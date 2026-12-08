@@ -2,6 +2,7 @@ import { actionErrorMessage } from "@/lib/action-error";
 import * as React from "react";
 import { useRefreshModelCatalog } from "@/lib/model-catalog";
 import { McpApprovalsLink } from "./admin-mcp-approvals-screen";
+import { ConnectorMark, mcpFaviconUrl } from "../connector-mark";
 import { EllipsisVertical, FlaskConical, LoaderCircle, Plus, PlugZap, Trash2 } from "lucide-react";
 import {
   DropdownMenu,
@@ -383,7 +384,10 @@ export function PersonalMcpScreen({ client, config, permissions }: ManagementScr
             const status = personalMcpStatus(server, connector);
             const busy = busyServerId === server.id;
             return [
-            <span className="block max-w-[30rem]"><CellStack primary={server.name} secondary={server.url} /></span>,
+            <span className="flex min-w-0 max-w-[30rem] items-center gap-2.5">
+              <ConnectorMark faviconUrl={mcpFaviconUrl(config.apiBaseUrl, server.id, server.updatedAt)} className="size-4 shrink-0 object-contain text-muted-foreground" />
+              <CellStack primary={server.name} secondary={server.url} />
+            </span>,
             AUTH_LABELS[server.auth],
             <span className="inline-flex flex-wrap items-center gap-2" data-sort={status.rank}>
               <StatusPill tone={status.tone}>{status.label}</StatusPill>

@@ -211,6 +211,22 @@ export class ConnectorsService {
     return ConnectorSchema.array().parse([...builtIns, ...custom]);
   }
 
+  async mcpFaviconEndpoint(tenantId: string, userId: string, id: string, readOrganizationCatalog: boolean): Promise<string | null> {
+    const [row] = await this.database.withTenant(tenantId, (db) => db.query<{ url: string | null }>(`
+      SELECT connector.endpoint_url AS url FROM organization_connectors AS connector
+      WHERE connector.id=$1 AND connector.kind='custom_mcp'
+        AND ($3::boolean OR (connector.enabled AND connector.publication_status='published' AND connector.approval_status='approved')
+          OR EXISTS (
+            SELECT 1 FROM connector_approval_requests AS request
+            WHERE request.tenant_id=connector.tenant_id AND request.connector_id=connector.id AND request.user_id=$2
+          ))
+      UNION ALL
+      SELECT url FROM personal_mcp_servers WHERE id=$1 AND user_id=$2
+      LIMIT 1
+    `, [id, userId, readOrganizationCatalog]));
+    return row?.url ?? null;
+  }
+
   async listCustomRequests(tenantId: string, userId: string): Promise<Connector[]> {
     const rows = await this.database.withTenant(tenantId, (db) => db.query<{ id: string }>(`
       SELECT request.connector_id AS id

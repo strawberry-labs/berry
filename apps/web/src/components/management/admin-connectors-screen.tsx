@@ -27,7 +27,7 @@ import {
   SegmentedControl, SettingList, SettingRow, StatusPill, Textarea, formatDate, formatDateTime,
 } from "./management-primitives";
 import { useResource, type ManagementScreenProps } from "./management-context";
-import { ConnectorMark, GoogleWorkspaceWordmark } from "../connector-mark";
+import { ConnectorMark, GoogleWorkspaceWordmark, mcpFaviconUrl } from "../connector-mark";
 
 const EMPTY_GOOGLE: GoogleConnectorConfiguration = {
   configured: false,
@@ -50,7 +50,7 @@ export async function loadAdminConnectorData(client: AdminConnectorClient, tenan
   return { connectors, google };
 }
 
-export function AdminConnectorsScreen({ client, tenantId, permissions }: ManagementScreenProps) {
+export function AdminConnectorsScreen({ client, config, tenantId, permissions }: ManagementScreenProps) {
   const canWrite = permissions.includes("mcp:write");
   const canConfigure = permissions.includes("org_settings:write");
   const canReadGoogleConfiguration = permissions.includes("org_settings:read");
@@ -227,7 +227,10 @@ export function AdminConnectorsScreen({ client, tenantId, permissions }: Managem
             activeRow={activeIndex >= 0 ? activeIndex : null}
             rowLabel={(index) => approvedCustom[index]?.name ?? "Server"}
             rows={approvedCustom.map((connector) => [
-              <CellStack primary={connector.name} secondary={<span className="font-mono">{connector.url}</span>} />,
+              <span className="flex min-w-0 items-center gap-2.5">
+                <ConnectorMark faviconUrl={mcpFaviconUrl(config.apiBaseUrl, connector.id, connector.updatedAt)} className="size-4 shrink-0 object-contain text-muted-foreground" />
+                <CellStack primary={connector.name} secondary={<span className="font-mono">{connector.url}</span>} />
+              </span>,
               <CustomStatusPill connector={connector} />,
               connector.serverApproved ? "Member request" : "Administrator",
               connector.authStrategy === "shared" ? "One organization credential" : "Each member signs in",

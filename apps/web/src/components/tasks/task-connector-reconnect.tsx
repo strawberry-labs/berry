@@ -3,9 +3,9 @@ import type { BerryApiClient } from "@berry/api-client";
 import type { TaskConnectorReconnect } from "@berry/shared";
 import { Button } from "@berry/desktop-ui/components/ui/button";
 import { toast } from "sonner";
-import { ConnectorMark } from "../connector-mark";
+import { ConnectorMark, mcpFaviconUrl } from "../connector-mark";
 
-export function TaskConnectorReconnects({ client, taskId, active }: { client: BerryApiClient; taskId: string; active: boolean }) {
+export function TaskConnectorReconnects({ client, taskId, active, apiBaseUrl }: { client: BerryApiClient; taskId: string; active: boolean; apiBaseUrl: string | null }) {
   const [actions, setActions] = React.useState<TaskConnectorReconnect[]>([]);
   const [busy, setBusy] = React.useState<string | null>(null);
   const storageKey = `berry.mcp-reconnect.dismissed:${taskId}`;
@@ -78,7 +78,7 @@ export function TaskConnectorReconnects({ client, taskId, active }: { client: Be
   return pending.map((action) => (
     <article key={actionKey(action)} className="flex min-w-0 flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-[var(--berry-card-bg)] px-3 py-2.5" data-testid="mcp-reconnect-card">
       <div className="flex min-w-0 items-center gap-3">
-        <ConnectorMark connectorKey={action.connectorKey ?? ""} className="size-5 shrink-0 object-contain text-muted-foreground" />
+        <ConnectorMark connectorKey={action.connectorKey ?? ""} faviconUrl={mcpFaviconUrl(apiBaseUrl, action.connectorId)} className="size-5 shrink-0 object-contain text-muted-foreground" />
         <div className="min-w-0" role="status">
           <p className="text-sm font-medium">Reconnect {action.name}</p>
           <p className="text-xs text-muted-foreground">{action.canReconnect ? "Sign in again to use this connector in the chat." : "Ask an organization administrator to reconnect this server."}</p>

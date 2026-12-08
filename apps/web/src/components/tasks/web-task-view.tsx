@@ -193,7 +193,7 @@ export function Thread({ sessionId, taskId, messages, stream: initialStream, cli
         adapter={adapter}
         liveContent={imageGenerationContent}
         afterMessages={client && !readOnly ? (
-          <TaskConnectorReconnects key={taskId} client={client} taskId={taskId} active={Boolean(stream.turnActive || activeStatus)} />
+          <TaskConnectorReconnects key={taskId} client={client} taskId={taskId} active={Boolean(stream.turnActive || activeStatus)} apiBaseUrl={config.apiBaseUrl} />
         ) : null}
         {...(onLoadOlderMessages ? { onLoadOlderMessages } : {})}
         hasOlderMessages={hasOlderMessages}

@@ -8,6 +8,7 @@ import {
   Header,
   Headers,
   Inject,
+  NotFoundException,
   Param,
   Patch,
   Post,
@@ -15,6 +16,7 @@ import {
   Query,
   Req,
   Res,
+  StreamableFile,
 } from "@nestjs/common";
 import { SELF_HOST_TENANT_ID } from "@berry/db";
 import { ConnectorAccessLevelSchema, ConnectorWorkspaceAccessModeSchema, DurableSecretEnvelopeSchema, type Connector, type JsonValue, type OrgPermission } from "@berry/shared";
@@ -26,6 +28,7 @@ import { PublicAuth } from "../auth/auth.decorators.ts";
 import { ENTERPRISE_IDENTITY_REPOSITORY, type EnterpriseIdentityRepository } from "../identity/identity.repository.ts";
 import { CONNECTORS, ConnectorsService } from "./connectors.service.ts";
 import type { GoogleConnectorKey } from "./google-tools.ts";
+import { getMcpFavicon } from "./mcp-favicon.ts";
 import { FilePlatformService } from "../files/file-platform.service.ts";
 
 const GoogleKeySchema = z.enum(["google-workspace", "gmail", "google-calendar"]);
@@ -77,6 +80,21 @@ export class ConnectorsController {
   @Get()
   list(@Req() request: AuthenticatedRequest): Promise<Connector[]> {
     return this.connectors.list(tenantId(), request.auth!.user.id).then((items) => items.filter((item) => item.enabled && item.publicationStatus === "published" && item.approvalStatus === "approved"));
+  }
+
+  @Get(":id/favicon")
+  @Header("Cache-Control", "private, max-age=300")
+  @Header("Content-Security-Policy", "sandbox; default-src 'none'")
+  @Header("X-Content-Type-Options", "nosniff")
+  async mcpFavicon(@Req() request: AuthenticatedRequest, @Param("id") id: string) {
+    if (id.length > 256) throw new NotFoundException("Connector favicon unavailable");
+    const organizationId = tenantId();
+    const userId = request.auth!.user.id;
+    const readOrganizationCatalog = await this.identity.authorize(userId, organizationId, "mcp:read");
+    const endpoint = await this.connectors.mcpFaviconEndpoint(organizationId, userId, id, readOrganizationCatalog);
+    const icon = endpoint ? await getMcpFavicon(endpoint) : null;
+    if (!icon) throw new NotFoundException("Connector favicon unavailable");
+    return new StreamableFile(icon.bytes, { type: icon.contentType, length: icon.bytes.length });
   }
 
   @Get("requests")

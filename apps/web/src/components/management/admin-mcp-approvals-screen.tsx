@@ -6,12 +6,14 @@ import type { Connector, OrgPermission } from "@berry/shared";
 import { Check, RefreshCw, ShieldCheck } from "lucide-react";
 import { managementQueryKeys } from "@/lib/management-query-keys";
 import { useResource, type ManagementScreenProps } from "./management-context";
+import { ConnectorMark, mcpFaviconUrl } from "../connector-mark";
 import {
   AsyncState, Button, CellStack, DataTable, InlineNotice, ManagementPage, PermissionDenied,
   Section, StatusPill, formatDate,
 } from "./management-primitives";
 
 type ApprovalProps = Pick<ManagementScreenProps, "client" | "tenantId" | "permissions">;
+type QueueProps = ApprovalProps & { showReviewed?: boolean; apiBaseUrl?: string | null };
 
 const TRANSPORT_LABEL: Record<string, string> = { "streamable-http": "Streamable HTTP", "http-sse": "HTTP + SSE" };
 const AUTH_LABEL: Record<string, string> = { oauth: "OAuth", bearer: "Bearer token", none: "No authentication" };
@@ -33,7 +35,7 @@ export function McpApprovalsLink({ permissions }: Pick<ApprovalProps, "permissio
   return <Button variant="secondary" asChild><Link to="/admin/$tab" params={{ tab: "mcp-approvals" }} search={{}}><ShieldCheck aria-hidden />MCP approvals</Link></Button>;
 }
 
-export function AdminMcpApprovalsScreen(props: ApprovalProps) {
+export function AdminMcpApprovalsScreen({ config, ...props }: ApprovalProps & Pick<ManagementScreenProps, "config">) {
   if (!canReadMcpApprovals(props.permissions)) return <PermissionDenied label="MCP approvals" />;
   return (
     <ManagementPage
@@ -41,17 +43,17 @@ export function AdminMcpApprovalsScreen(props: ApprovalProps) {
       eyebrow="AI & tools"
       description="MCP servers that members have asked to use. An approved server joins the organization’s connectors, where each member connects their own account."
     >
-      <McpApprovalQueue {...props} showReviewed />
+      <McpApprovalQueue {...props} apiBaseUrl={config.apiBaseUrl} showReviewed />
     </ManagementPage>
   );
 }
 
-export function McpApprovalQueue(props: ApprovalProps & { showReviewed?: boolean }) {
+export function McpApprovalQueue(props: QueueProps) {
   if (!canReadMcpApprovals(props.permissions)) return null;
   return <AuthorizedMcpApprovalQueue {...props} />;
 }
 
-function AuthorizedMcpApprovalQueue({ client, tenantId, permissions, showReviewed = false }: ApprovalProps & { showReviewed?: boolean }) {
+function AuthorizedMcpApprovalQueue({ client, tenantId, permissions, apiBaseUrl, showReviewed = false }: QueueProps) {
   const queryClient = useQueryClient();
   const refreshCatalog = useRefreshModelCatalog();
   const resource = useResource(`connectors:approvals:${tenantId}`, () => client ? client.listOrganizationConnectors(tenantId) : Promise.resolve([]), [] as Connector[]);
@@ -107,10 +109,13 @@ function AuthorizedMcpApprovalQueue({ client, tenantId, permissions, showReviewe
           <div className="grid divide-y divide-border">
             {pending.map((connector) => (
               <div key={connector.id} className="flex flex-wrap items-center justify-between gap-x-6 gap-y-2.5 px-4 py-3">
-                <div className="grid min-w-0 flex-1 gap-0.5">
-                  <b className="text-md font-medium text-foreground">{connector.name}</b>
-                  <code className="break-all text-muted-foreground">{connector.url}</code>
-                  <span className="text-xs text-muted-foreground">{connectionSummary(connector)}</span>
+                <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                  <ConnectorMark faviconUrl={mcpFaviconUrl(apiBaseUrl, connector.id, connector.updatedAt)} className="mt-0.5 size-4 shrink-0 object-contain text-muted-foreground" />
+                  <div className="grid min-w-0 gap-0.5">
+                    <b className="text-md font-medium text-foreground">{connector.name}</b>
+                    <code className="break-all text-muted-foreground">{connector.url}</code>
+                    <span className="text-xs text-muted-foreground">{connectionSummary(connector)}</span>
+                  </div>
                 </div>
                 <div className="flex shrink-0 items-center gap-2">
                   <Button variant="secondary" aria-label={`Reject ${connector.name}`} disabled={!canWrite || Boolean(busy)} onClick={() => void review(connector, "reject")}>{busy === `${connector.id}:reject` ? "Rejecting…" : "Reject"}</Button>
@@ -133,7 +138,10 @@ function AuthorizedMcpApprovalQueue({ client, tenantId, permissions, showReviewe
           label="Reviewed requests"
           columns={["Server", "Decision", "Connection", "Updated"]}
           rows={reviewed.map((connector) => [
-            <CellStack primary={connector.name} secondary={<span className="font-mono">{connector.url}</span>} />,
+            <span className="flex min-w-0 items-center gap-2.5">
+              <ConnectorMark faviconUrl={mcpFaviconUrl(apiBaseUrl, connector.id, connector.updatedAt)} className="size-4 shrink-0 object-contain text-muted-foreground" />
+              <CellStack primary={connector.name} secondary={<span className="font-mono">{connector.url}</span>} />
+            </span>,
             <StatusPill tone={connector.approvalStatus === "approved" ? "good" : "danger"}>{connector.approvalStatus === "approved" ? "Approved" : "Rejected"}</StatusPill>,
             connectionSummary(connector),
             formatDate(connector.updatedAt),

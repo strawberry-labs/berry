@@ -19,9 +19,9 @@ import {
 } from "./management-primitives";
 import { useResource, type ManagementScreenProps } from "./management-context";
 import { PersonalConnectorsSkeleton } from "./management-screen-skeletons";
-import { ConnectorMark } from "../connector-mark";
+import { ConnectorMark, mcpFaviconUrl } from "../connector-mark";
 
-export function PersonalConnectorsScreen({ client, permissions }: ManagementScreenProps) {
+export function PersonalConnectorsScreen({ client, config, permissions }: ManagementScreenProps) {
   const resource = useResource("connectors:me", () => client?.listConnectors() ?? Promise.resolve([]), [] as Connector[]);
   const requests = useResource("connectors:requests", () => client?.listConnectorRequests() ?? Promise.resolve([]), [] as Connector[]);
   const canApprove = permissions.includes("mcp:write");
@@ -160,7 +160,7 @@ export function PersonalConnectorsScreen({ client, permissions }: ManagementScre
             const status = connectorStatus(connector);
             return [
               <span className="flex min-w-0 max-w-[30rem] items-center gap-3">
-                <ConnectorIcon connector={connector} />
+                <ConnectorIcon connector={connector} apiBaseUrl={config.apiBaseUrl} />
                 <CellStack primary={connector.name} secondary={connector.description || connector.url} />
               </span>,
               <span className="text-muted-foreground">{connector.services.length ? connector.services.join(", ") : connector.kind === "custom_mcp" ? "MCP server" : "—"}</span>,
@@ -274,8 +274,11 @@ function needsReconnect(connector: Connector): boolean {
   return connector.approvalStatus === "approved" && ["reauth_required", "revoked", "error"].includes(connector.connectionStatus);
 }
 
-function ConnectorIcon({ connector }: { connector: Connector }) {
-  return <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-[var(--berry-surface-under)] text-muted-foreground"><ConnectorMark connectorKey={connector.key} className="size-4 object-contain" /></span>;
+function ConnectorIcon({ connector, apiBaseUrl }: { connector: Connector; apiBaseUrl: string | null }) {
+  const faviconUrl = connector.kind === "custom_mcp" ? mcpFaviconUrl(apiBaseUrl, connector.id, connector.updatedAt) : undefined;
+  return <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-[var(--berry-surface-under)] text-muted-foreground">
+    <ConnectorMark connectorKey={connector.key} faviconUrl={faviconUrl} className="size-4 object-contain" />
+  </span>;
 }
 
 function humanTool(value: string): string { return value.replace(/^google_/, "").replaceAll("_", " ").replace(/^\w/, (letter) => letter.toUpperCase()); }
