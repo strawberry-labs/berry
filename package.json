@@ -74,7 +74,8 @@
       "vue@^3.0.0": "3.5.42"
     },
     "patchedDependencies": {
-      "expo-modules-jsi@57.1.1": "patches/expo-modules-jsi@57.1.1.patch"
+      "expo-modules-jsi@57.1.1": "patches/expo-modules-jsi@57.1.1.patch",
+      "mem0ai@3.1.2": "patches/mem0ai@3.1.2.patch"
     }
   }
 }
