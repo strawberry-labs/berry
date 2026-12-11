@@ -1,6 +1,6 @@
 import type { Pool } from "pg";
 import { SELF_HOST_WORKSPACE_ID } from "@berry/db";
-import { sealConnectorSecret } from "@berry/shared";
+import { OrgMembershipSchema, sealConnectorSecret } from "@berry/shared";
 import { describe, expect, it, vi } from "vitest";
 import { createBetterAuthOptions, RealBetterAuthRuntime, type BerryAuthDescription } from "./auth-runtime.ts";
 
@@ -651,6 +651,7 @@ describe("Better Auth runtime config", () => {
 
     expect(query.mock.calls.some(([sql]) => sql.includes("pg_advisory_xact_lock"))).toBe(true);
     expect(query.mock.calls.find(([sql]) => sql.includes("INSERT INTO tenant_memberships"))?.[0]).toContain("'owner', 'setup'");
+    expect(OrgMembershipSchema.shape.source.safeParse("setup").success).toBe(true);
     expect(query.mock.calls.find(([sql]) => sql.includes("UPDATE workspaces"))?.[1]).toEqual([
       "00000000-0000-7000-8000-000000000001",
       "00000000-0000-7000-8000-000000000111",

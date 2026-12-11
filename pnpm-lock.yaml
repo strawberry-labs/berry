@@ -38,6 +38,9 @@ patchedDependencies:
   expo-modules-jsi@57.1.1:
     hash: d99b3eb0fb5dfd299a1537082e7f09da96c1c6af2efff6ddb25e744286ae6b72
     path: patches/expo-modules-jsi@57.1.1.patch
+  mem0ai@3.1.2:
+    hash: d5d52935970cba9a4c6aecd480ad34aa725874e91ea71bfd437804f7bb047f1a
+    path: patches/mem0ai@3.1.2.patch
 
 importers:
 
@@ -351,7 +354,7 @@ importers:
         version: link:../../packages/personal-memory
       mem0ai:
         specifier: 3.1.2
-        version: 3.1.2(@cloudflare/workers-types@4.20260702.1)(@google/genai@1.52.0(@modelcontextprotocol/sdk@1.32.0(@cfworker/json-schema@4.1.1)(zod@3.25.76)))(@langchain/core@1.2.3(@opentelemetry/api@1.9.0)(openai@6.26.0(ws@8.21.0)(zod@3.25.76))(ws@8.21.0))(@types/jest@29.5.14)(@types/pg@8.15.6)(better-sqlite3@12.11.1)(compromise@14.16.0)(mongodb@7.5.0)(natural@8.1.1(@opentelemetry/api@1.9.0))(pg@8.22.0)(ws@8.21.0)
+        version: 3.1.2(patch_hash=d5d52935970cba9a4c6aecd480ad34aa725874e91ea71bfd437804f7bb047f1a)(@cloudflare/workers-types@4.20260702.1)(@google/genai@1.52.0(@modelcontextprotocol/sdk@1.32.0(@cfworker/json-schema@4.1.1)(zod@3.25.76)))(@langchain/core@1.2.3(@opentelemetry/api@1.9.0)(openai@6.26.0(ws@8.21.0)(zod@3.25.76))(ws@8.21.0))(@types/jest@29.5.14)(@types/pg@8.15.6)(better-sqlite3@12.11.1)(compromise@14.16.0)(mongodb@7.5.0)(natural@8.1.1(@opentelemetry/api@1.9.0))(pg@8.22.0)(ws@8.21.0)
       pg:
         specifier: 8.22.0
         version: 8.22.0
@@ -13783,9 +13786,7 @@ snapshots:
       metro-runtime: 0.84.5
     transitivePeerDependencies:
       - '@babel/core'
-      - bufferutil
       - supports-color
-      - utf-8-validate
 
   '@react-native/normalize-colors@0.74.89':
     optional: true
@@ -17787,7 +17788,7 @@ snapshots:
 
   media-typer@1.1.0: {}
 
-  mem0ai@3.1.2(@cloudflare/workers-types@4.20260702.1)(@google/genai@1.52.0(@modelcontextprotocol/sdk@1.32.0(@cfworker/json-schema@4.1.1)(zod@3.25.76)))(@langchain/core@1.2.3(@opentelemetry/api@1.9.0)(openai@6.26.0(ws@8.21.0)(zod@3.25.76))(ws@8.21.0))(@types/jest@29.5.14)(@types/pg@8.15.6)(better-sqlite3@12.11.1)(compromise@14.16.0)(mongodb@7.5.0)(natural@8.1.1(@opentelemetry/api@1.9.0))(pg@8.22.0)(ws@8.21.0):
+  mem0ai@3.1.2(patch_hash=d5d52935970cba9a4c6aecd480ad34aa725874e91ea71bfd437804f7bb047f1a)(@cloudflare/workers-types@4.20260702.1)(@google/genai@1.52.0(@modelcontextprotocol/sdk@1.32.0(@cfworker/json-schema@4.1.1)(zod@3.25.76)))(@langchain/core@1.2.3(@opentelemetry/api@1.9.0)(openai@6.26.0(ws@8.21.0)(zod@3.25.76))(ws@8.21.0))(@types/jest@29.5.14)(@types/pg@8.15.6)(better-sqlite3@12.11.1)(compromise@14.16.0)(mongodb@7.5.0)(natural@8.1.1(@opentelemetry/api@1.9.0))(pg@8.22.0)(ws@8.21.0):
     dependencies:
       '@cloudflare/workers-types': 4.20260702.1
       '@types/jest': 29.5.14

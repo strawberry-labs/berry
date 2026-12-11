@@ -1,0 +1,52 @@
+diff --git a/dist/oss/index.js b/dist/oss/index.js
+index c79fdcb439c4cb016381f8953f544f4ca6895722..4a10bb95a9f65c3e54d4be95c6769c9d28463a43 100644
+--- a/dist/oss/index.js
++++ b/dist/oss/index.js
+@@ -550,7 +550,9 @@ var OpenAILLM = class {
+         };
+       }),
+       model: this.model,
+-      response_format: responseFormat,
++      // Berry patch: Anthropic's OpenAI-compatible endpoint rejects json_object
++      // (it accepts only strict json_schema). The prompts already ask for JSON.
++      ...!(responseFormat?.type === "json_object" && String(this.openai.baseURL).includes("api.anthropic.com")) && { response_format: responseFormat },
+       ...tools && { tools, tool_choice: "auto" }
+     });
+     const response = completion.choices[0].message;
+@@ -5186,7 +5188,9 @@ var AzureOpenAILLM = class {
+         };
+       }),
+       model: this.model,
+-      response_format: responseFormat,
++      // Berry patch: Anthropic's OpenAI-compatible endpoint rejects json_object
++      // (it accepts only strict json_schema). The prompts already ask for JSON.
++      ...!(responseFormat?.type === "json_object" && String(this.openai.baseURL).includes("api.anthropic.com")) && { response_format: responseFormat },
+       ...tools && { tools, tool_choice: "auto" }
+     });
+     const response = completion.choices[0].message;
+diff --git a/dist/oss/index.mjs b/dist/oss/index.mjs
+index 7c322da5d5b78511f4f25ff442748cca3c922f29..a6d606b2c4b80ea50ad37c7861d0a7bad7ee6b66 100644
+--- a/dist/oss/index.mjs
++++ b/dist/oss/index.mjs
+@@ -461,7 +461,9 @@ var OpenAILLM = class {
+         };
+       }),
+       model: this.model,
+-      response_format: responseFormat,
++      // Berry patch: Anthropic's OpenAI-compatible endpoint rejects json_object
++      // (it accepts only strict json_schema). The prompts already ask for JSON.
++      ...!(responseFormat?.type === "json_object" && String(this.openai.baseURL).includes("api.anthropic.com")) && { response_format: responseFormat },
+       ...tools && { tools, tool_choice: "auto" }
+     });
+     const response = completion.choices[0].message;
+@@ -5097,7 +5099,9 @@ var AzureOpenAILLM = class {
+         };
+       }),
+       model: this.model,
+-      response_format: responseFormat,
++      // Berry patch: Anthropic's OpenAI-compatible endpoint rejects json_object
++      // (it accepts only strict json_schema). The prompts already ask for JSON.
++      ...!(responseFormat?.type === "json_object" && String(this.openai.baseURL).includes("api.anthropic.com")) && { response_format: responseFormat },
+       ...tools && { tools, tool_choice: "auto" }
+     });
+     const response = completion.choices[0].message;

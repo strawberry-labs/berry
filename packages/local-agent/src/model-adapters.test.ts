@@ -133,6 +133,16 @@ describe("OpenAIResponsesAdapter", () => {
     expect(capture.body?.reasoning).toEqual({ effort: "high" });
   });
 
+  it("omits temperature for Claude 5.5 models and keeps it for others", async () => {
+    const capture: { body?: Record<string, unknown> } = {};
+    const adapter = new OpenAIResponsesAdapter({ client: fakeClient([{ type: "response.completed", response: {} }], capture) });
+    const context: Context = { messages: [{ role: "user", content: "hi", timestamp: 1 }] };
+    await collect(adapter.stream(createBerryModel({ ...responsesProvider, models: [{ id: "claude-haiku-5-5" }] }, "claude-haiku-5-5"), context, { temperature: 0 }));
+    expect(capture.body).not.toHaveProperty("temperature");
+    await collect(adapter.stream(createBerryModel(responsesProvider, "gpt-test"), context, { temperature: 0 }));
+    expect(capture.body?.temperature).toBe(0);
+  });
+
   it("maps output text deltas and usage onto pi-ai events", async () => {
     const adapter = new OpenAIResponsesAdapter({
       client: fakeClient([
@@ -511,6 +521,16 @@ describe("AnthropicMessagesAdapter", () => {
     );
     await collect(adapter.stream(model, { messages: [{ role: "user", content: "think", timestamp: 1 }] }, { reasoning: "medium" }));
     expect(capture.body?.thinking).toEqual({ type: "enabled", budget_tokens: 8192 });
+  });
+
+  it("omits temperature for Claude 5.5 models and keeps it for earlier ones", async () => {
+    const capture: { body?: Record<string, unknown> } = {};
+    const adapter = new AnthropicMessagesAdapter({ client: fakeClient([{ type: "message_stop" }], capture) });
+    const context: Context = { messages: [{ role: "user", content: "hi", timestamp: 1 }] };
+    await collect(adapter.stream(createBerryModel({ ...anthropicProvider, models: [{ id: "claude-haiku-5-5" }] }, "claude-haiku-5-5"), context, { temperature: 0 }));
+    expect(capture.body).not.toHaveProperty("temperature");
+    await collect(adapter.stream(createBerryModel({ ...anthropicProvider, models: [{ id: "claude-haiku-4-5" }] }, "claude-haiku-4-5"), context, { temperature: 0 }));
+    expect(capture.body?.temperature).toBe(0);
   });
 
   it("maps text streaming, system prompt placement, and stop reasons", async () => {
