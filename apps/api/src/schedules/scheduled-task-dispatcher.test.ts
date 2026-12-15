@@ -27,6 +27,22 @@ describe("scheduled task dispatcher", () => {
     expect(agent.startTurn).toHaveBeenCalledTimes(state === "empty" ? 0 : 1);
   });
 
+  it("carries only matching verified delivery keys from the gate to the same scheduled run", async () => {
+    const { dispatcher, agent, repo, claim, connectors } = fixture();
+    const mailScan = { through: "2026-12-15T05:00:00Z", groupId: "group", connectorId: "tracker" };
+    repo.claimPending.mockResolvedValue([{ ...claim, input: { ...claim.input, completionRule: { coverage: { mailScan } } },
+      activityGate: { kind: "gmail_since_checkpoint", deliveryGroupId: "group", connectorId: "tracker", checkpointTool: "checkpoint" } }]);
+    connectors.isScheduledMailboxIdle.mockImplementation(async (_tenant, _owner, gate) => {
+      expect(gate.through).toBe(mailScan.through);
+      gate.onHandled(["a".repeat(64)]);
+      return false;
+    });
+    await dispatcher.tick();
+    const request = agent.startTurn.mock.calls[0]?.[0];
+    expect(request.scheduledCompletionRule.coverage.mailScan.handledCopies).toEqual(["a".repeat(64)]);
+    expect(repo.skipIdle).not.toHaveBeenCalled();
+  });
+
   it("records a disconnected prerequisite without paying for a model call", async () => {
     const { dispatcher, agent, repo, connectors, claim } = fixture();
     repo.claimPending.mockResolvedValue([{ ...claim, activityGate: { kind: "gmail_since_checkpoint", connectorId: "tracker", checkpointTool: "checkpoint" } }]);
@@ -50,6 +66,15 @@ describe("scheduled task dispatcher", () => {
       search.mockResolvedValue(page);
       expect(await idleMailboxSince(checkpoint, email, search)).toBe(false);
     }
+  });
+  it("checks only mail due at the frozen end even when a delayed run is dispatched late", async () => {
+    const email = "owner@example.org";
+    const checkpoint = { completedThrough: "2026-12-15T03:00:00Z", activity: { mailboxAddress: email, hasPendingWork: false } };
+    const search = vi.fn().mockResolvedValue({ messages: [] });
+    const through = "2026-12-15T05:00:00.000Z";
+    const dispatch = Date.parse("2026-12-15T06:35:00Z");
+    expect(await idleMailboxSince(checkpoint, email, search, { deliveryDelaySeconds: 3600, through }, dispatch)).toBe(true);
+    expect(search).toHaveBeenCalledWith(expect.objectContaining({ query: expect.stringContaining("before:" + (Date.parse(through) / 1000 + 1)) }));
   });
   it("admits through the ordinary agent path with owner identity and a stable operation ID", async () => {
     const { claim, repo, agent, dispatcher } = fixture();

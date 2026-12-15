@@ -5857,6 +5857,41 @@ describe("durable turn runner", () => {
     expect(repository.current.progress?.budgetReason).toBe("duplicate_tool_call_loop");
   });
 
+  it.each([false, true])("can read the next Gmail message after a duplicate (%s parallel)", async (parallel) => {
+    const name = "mcp__Gmail__gmail_read_message";
+    const read = (sequence: number, messageId: string): DurableTurnStep => ({
+      ...toolStep("pending", "read_only", false),
+      sequence,
+      type: `tool.${name}`,
+      input: { toolName: name, toolCallId: randomUUID(), arguments: { messageId } },
+    });
+    const repository = new FakeTurnRepository(snapshot("executing_tool", [admittedStep(), read(1, "first")]));
+    const execute = vi.fn(async (_snapshot: DurableTurnSnapshot, step: DurableTurnStep) => ({
+      output: { message: (step.input.arguments as { messageId: string }).messageId },
+      summary: "Read email",
+    }));
+    const runner = new DurableTurnRunner(repository, unusedModel(), { execute, supportsConcurrency: () => parallel });
+    const advance = () => runner.execute({ tenantId, runId, reason: "continue" });
+
+    await advance();
+    queueToolForExecution(repository, read(3, "first"));
+    await advance();
+    queueToolForExecution(repository, read(5, "first"));
+    await advance();
+    const repeat = read(7, "first");
+    const sibling = read(8, "next");
+    queueToolForExecution(repository, repeat);
+    queueToolForExecution(repository, sibling);
+    await expect(advance()).resolves.toMatchObject({ state: parallel ? "calling_model" : "executing_tool" });
+    if (!parallel) await advance();
+
+    expect(repository.current.steps.find((step) => step.id === repeat.id))
+      .toMatchObject({ state: "failed", error: "duplicate_tool_call_suppressed" });
+    expect(repository.current.steps.find((step) => step.id === sibling.id)?.state).toBe("completed");
+    expect(execute).toHaveBeenCalledTimes(3);
+    expect(finalAnswerRequested(repository)).toBe(false);
+  });
+
   describe("asynchronous job polling (task 917)", () => {
     const poll = (sequence: number): DurableTurnStep => ({
       ...toolStep("pending", "read_only", false),

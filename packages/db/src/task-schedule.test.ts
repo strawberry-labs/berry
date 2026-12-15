@@ -1,8 +1,36 @@
 import { describe, expect, it } from "vitest";
 import { nextTaskScheduleRun, normalizeTaskSchedule } from "./task-schedule.ts";
+import { scheduledCompletionRule, type ScheduledMailActivityGate } from "./scheduled-tasks.ts";
 
 const now = new Date("2026-03-27T10:00:00Z");
 describe("scheduled calendar occurrences", () => {
+  it.each([
+    ["2026-12-15T04:01:00Z", "2026-12-15T05:00:00.000Z"], // Tuesday 09:00 and 10:00 Dubai
+    ["2026-12-19T02:01:00Z", "2026-12-19T13:00:00.000Z"], // Saturday 17:00 and 18:00 Dubai
+  ])("freezes the same cutoff for the primary and delayed mailboxes after %s", (after, cutoff) => {
+    const next = (expression: string) => nextTaskScheduleRun({ kind: "cron", timezone: "Asia/Dubai", expression }, new Date(after));
+    const primary = next("0 5-18/2 * * 1-5\n0 5-18/12 * * 0,6");
+    const delayed = next("0 6-18/2 * * 1-5\n0 6-18/12 * * 0,6");
+    expect(delayed.getTime() - primary.getTime()).toBe(3_600_000);
+    const prefix = "mcp__Connect__work_winning_bid_tracker_";
+    const gate: ScheduledMailActivityGate = {
+      kind: "gmail_since_checkpoint", connectorId: "connect", checkpointTool: "work_winning_bid_tracker_get_checkpoint",
+      deliveryGroupId: "7ad3c7d2-71fb-4597-a683-e1e799a1a557",
+      completionRule: {
+        startTool: prefix + "start_scan", finishTool: prefix + "complete_scan", idField: "id",
+        coverage: { checkpointTool: prefix + "get_checkpoint", targetPath: ["scanPlan", "through"],
+          checkpointPath: ["completedThrough"], finishedPath: ["checkpoint", "completedThrough"], readyPath: ["scanPlan", "status"], readyValue: "ready" },
+      },
+    };
+    const expected = { connectorId: gate.connectorId, groupId: gate.deliveryGroupId, through: cutoff };
+    expect(scheduledCompletionRule(gate, primary)?.coverage?.mailScan).toEqual(expected);
+    expect(scheduledCompletionRule({ ...gate, deliveryDelaySeconds: 3600 }, delayed)?.coverage?.mailScan).toEqual(expected);
+    const standalone = { ...gate };
+    delete standalone.deliveryGroupId;
+    expect(scheduledCompletionRule(standalone, delayed)).toBe(gate.completionRule);
+    expect(gate.completionRule?.coverage?.mailScan).toBeUndefined();
+  });
+
   it("keeps recurring clock time in its timezone", () => {
     expect(nextTaskScheduleRun({ kind: "cron", expression: "0 9 * * 1-5", timezone: "Asia/Dubai" }, now).toISOString()).toBe("2026-03-30T05:00:00.000Z");
   });

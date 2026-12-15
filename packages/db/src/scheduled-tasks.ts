@@ -11,7 +11,22 @@ export interface ScheduledTaskSqlExecutor {
   transaction?<T>(callback: (executor: ScheduledTaskSqlExecutor) => Promise<T>): Promise<T>;
 }
 export type ScheduledTaskScope = { tenantId: string; userId: string };
-export type ScheduledMailActivityGate = { kind: "gmail_since_checkpoint"; connectorId: string; checkpointTool: string; overlapSeconds?: number; deliveryDelaySeconds?: number; completionRule?: ToolCompletionRule };
+export type ScheduledMailActivityGate = { kind: "gmail_since_checkpoint"; connectorId: string; checkpointTool: string; overlapSeconds?: number; deliveryDelaySeconds?: number; deliveryGroupId?: string; completionRule?: ToolCompletionRule };
+// Freeze the scheduled occurrence (or the manual request time) before queueing.
+// An admission retry must not move a delayed scanner into the following window.
+export function scheduledCompletionRule(gate: ScheduledMailActivityGate | null | undefined, at: Date): ToolCompletionRule | undefined {
+  const rule = gate?.completionRule;
+  if (!gate?.deliveryGroupId || !rule?.coverage) return rule;
+  const delay = gate.deliveryDelaySeconds ?? 0;
+  if (!Number.isSafeInteger(delay) || delay < 0 || delay > 86_400) throw new Error("Invalid delivery delay");
+  const mailScan = {
+    connectorId: gate.connectorId,
+    groupId: gate.deliveryGroupId,
+    through: new Date(at.getTime() - delay * 1000).toISOString(),
+  };
+  return { ...rule, coverage: { ...rule.coverage, mailScan } };
+}
+
 export type ScheduledRunClaim = {
   activityGate?: ScheduledMailActivityGate | null;
   id: string; userId: string; sessionId: string; workspaceId: string; email: string; name: string;
@@ -177,8 +192,9 @@ export class SqlScheduledTaskRepository {
   }
 
   private async enqueue(sql: ScheduledTaskSqlExecutor, row: ScheduleRow, at: Date, trigger: "scheduled" | "manual", key: string, skipReason: string | null = null): Promise<ScheduledTaskRun> {
+    const completionRule = scheduledCompletionRule(row.activity_gate, at);
     const input = { prompt: row.prompt, timezone: row.schedule.timezone, reasoning: row.reasoning,
-      ...(row.activity_gate?.completionRule ? { completionRule: row.activity_gate.completionRule } : {}) };
+      ...(completionRule ? { completionRule } : {}) };
     const id = randomUUID();
     const [run] = await sql.query<RunRow>(`INSERT INTO scheduled_task_runs (id,tenant_id,schedule_id,scheduled_at,trigger,occurrence_key,state,input,error,finished_at)
       VALUES ($1::uuid,$2::uuid,$3::uuid,$4,$5,$6,$7,$8::jsonb,$9,CASE WHEN $9::text IS NULL THEN NULL ELSE now() END)

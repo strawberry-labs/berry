@@ -206,9 +206,28 @@ interface ConnectedServer {
   listedAt: number;
 }
 
-const operationContext = new AsyncLocalStorage<string>();
-export function withMcpOperation<T>(operationId: string, action: () => Promise<T>): Promise<T> {
-  return operationContext.run(operationId, action);
+// Keep the delivery identity scoped to the scheduled group. Model arguments
+// never carry the original header hash or the scoped key.
+export function scopedGmailDeliveryKey(tenantId: string, groupId: string, deliveryHash: string) {
+  return createHash("sha256").update(JSON.stringify([tenantId, groupId, deliveryHash])).digest("hex");
+}
+
+// A receipt from the preflight may hide only this particular delivery, in
+// this mailbox, at this exact Gmail internal time.
+export function localGmailCopyKey(scopedKey: string, messageId: string, receivedAt: number) {
+  return createHash("sha256").update(JSON.stringify([scopedKey, messageId, receivedAt])).digest("hex");
+}
+
+interface McpOperationContext {
+  id: string;
+  runStartedAt?: string;
+  deliveryKey?: string;
+  checkDeliveryKeys?: string[];
+}
+
+const operationContext = new AsyncLocalStorage<McpOperationContext>();
+export function withMcpOperation<T>(operation: McpOperationContext | string, action: () => Promise<T>): Promise<T> {
+  return operationContext.run(typeof operation === "string" ? { id: operation } : operation, action);
 }
 
 function wireJson(value: unknown): string {
@@ -735,8 +754,19 @@ export class McpToolSource {
     const requestOptions = { ...(signal ? { signal } : {}), ...(browserCall ? { timeout: 150_000 } : {}) };
     let result: Awaited<ReturnType<Client["callTool"]>>;
     try {
-      const operationId = operationContext.getStore();
-      result = await client.callTool({ name, arguments: args, ...(operationId ? { _meta: { "berry.dev/operation-id": operationId } } : {}) }, undefined, requestOptions);
+      const operation = operationContext.getStore();
+      result = await client.callTool({
+        name,
+        arguments: args,
+        ...(operation ? {
+          _meta: {
+            "berry.dev/operation-id": operation.id,
+            ...(operation.runStartedAt ? { "berry.dev/run-started-at": operation.runStartedAt } : {}),
+            ...(operation.deliveryKey ? { "berry.dev/delivery-key": operation.deliveryKey } : {}),
+            ...(operation.checkDeliveryKeys ? { "berry.dev/check-deliveries": operation.checkDeliveryKeys } : {}),
+          },
+        } : {}),
+      }, undefined, requestOptions);
     } catch (error) {
       if (error instanceof McpConnectionError) throw error;
       // Only a refusal from the HTTP transport proves the tool did not run.

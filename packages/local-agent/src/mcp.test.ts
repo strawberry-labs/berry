@@ -3,9 +3,11 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import * as remoteFetch from "./remote-fetch.ts";
 import {
   McpToolSource,
+  withMcpOperation,
   mcpServerSpecsFromJson,
   validatedRemoteMcpUrl,
   type McpServerSpec,
@@ -30,6 +32,33 @@ function stdioServer(overrides: Partial<McpServerSpec> = {}): McpServerSpec {
 }
 
 describe("McpToolSource", () => {
+  it("keeps mailbox operation metadata isolated across concurrent MCP calls", async () => {
+    const source = new McpToolSource({ servers: [stdioServer()] });
+    const wire = vi.spyOn(Client.prototype, "callTool");
+    try {
+      await source.connect();
+      const echo = source.listTools().find(tool => tool.name === "mcp__echo__echo")!;
+      const call = (message: string) => echo.execute(message, { message } as never, undefined, undefined);
+      const cutoff = "2026-12-15T05:00:00Z";
+      const key = "a".repeat(64);
+      await Promise.all([
+        withMcpOperation({ id: "coverage", runStartedAt: cutoff }, () => call("first")),
+        withMcpOperation({ id: "pending", checkDeliveryKeys: [key] }, () => call("second")),
+      ]);
+      await withMcpOperation({ id: "registration", deliveryKey: key }, () => call("third"));
+      await call("ordinary");
+      const request = (message: string) => wire.mock.calls.find(([params]) => params.arguments?.message === message)?.[0];
+      expect(request("first")?._meta).toEqual({ "berry.dev/operation-id": "coverage", "berry.dev/run-started-at": cutoff });
+      expect(request("second")?._meta).toEqual({ "berry.dev/operation-id": "pending", "berry.dev/check-deliveries": [key] });
+      expect(request("third")?._meta).toEqual({ "berry.dev/operation-id": "registration", "berry.dev/delivery-key": key });
+      expect(request("third")?.arguments).toEqual({ message: "third" });
+      expect(request("ordinary")?._meta).toBeUndefined();
+    } finally {
+      wire.mockRestore();
+      await source.close();
+    }
+  });
+
   it("exposes namespaced tools from a stdio server and executes them", async () => {
     const source = new McpToolSource({ servers: [stdioServer()] });
     await source.connect();

@@ -1960,7 +1960,9 @@ export class AgentApiController {
           resolvedRuntime.apiKey,
           resolvedRuntime.credentialRef,
         );
-        const enabledMcpServers = governedRequest.mcpServers.filter((server) => server.enabled && server.trusted);
+        const mailScan = httpRequest.scheduledCompletionRule?.coverage?.mailScan;
+        const enabledMcpServers = governedRequest.mcpServers.filter((server) => server.enabled && server.trusted
+          && (!mailScan || server.id === "connector_gmail" || server.id === mailScan.connectorId));
         const runtimePreparationDeadlineAt = capabilityPreparationDeadline();
         const mcpServersWork = observeAdmissionPreparation(Promise.all(enabledMcpServers.map((server) => durableMcpServer(server))));
         const visionWork = observeAdmissionPreparation(governedCapabilities.vision === true

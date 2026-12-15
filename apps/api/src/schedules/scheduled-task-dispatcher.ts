@@ -61,7 +61,13 @@ export class ScheduledTaskDispatcher implements OnApplicationBootstrap, OnModule
         return;
       }
       if (claim.activityGate?.kind === "gmail_since_checkpoint" && this.connectors) {
-        const idle = await this.connectors.isScheduledMailboxIdle(tenantId, claim.userId, claim.activityGate).catch((error: unknown) => {
+        const frozen = claim.input.completionRule?.coverage?.mailScan;
+        const gate = frozen && frozen.groupId === claim.activityGate.deliveryGroupId
+          && frozen.connectorId === claim.activityGate.connectorId
+          ? { ...claim.activityGate, through: frozen.through,
+              onHandled: (keys: string[]) => { frozen.handledCopies = keys; } }
+          : claim.activityGate;
+        const idle = await this.connectors.isScheduledMailboxIdle(tenantId, claim.userId, gate).catch((error: unknown) => {
           if (error instanceof ScheduledConnectionRequired) throw error;
           return false;
         });

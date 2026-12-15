@@ -1,6 +1,6 @@
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { McpConnectionError, McpToolError, McpToolSource, type McpServerSpec } from "@berry/local-agent/mcp";
+import { localGmailCopyKey, scopedGmailDeliveryKey, McpConnectionError, McpToolError, McpToolSource, type McpServerSpec } from "@berry/local-agent/mcp";
 import { openDurableSecret, type DurableSecretEnvelope } from "@berry/shared";
 import type { ChatToolDefinition } from "@berry/router-client";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -12,10 +12,49 @@ import {
   connectorArtifactText,
   DurableMcpToolExecutor,
   durableMcpToolPolicy,
+  gmailDeliveryKey,
+  omitHandledGmailCopies,
+  exactConnectorTools,
   sanitizeMcpJournalValue,
 } from "./mcp-tools.js";
 
 describe("durable MCP tool exposure", () => {
+  it("removes only a confirmed local copy and preserves coverage, unverified messages and pagination", () => {
+    const row = { id: "local", receivedAt: "2026-12-15T05:00:00Z", deliveryHash: "a".repeat(64), subject: "Invitation" };
+    const key = localGmailCopyKey(scopedGmailDeliveryKey("tenant", "group", row.deliveryHash), row.id, Date.parse(row.receivedAt));
+    const extra = { ...row, id: "direct" };
+    const fresh = { ...row, id: "no-hash", deliveryHash: undefined };
+    const page = { messages: [row, extra, fresh], inWindowCount: 4, knownInWindowCount: 1, remainingCount: 3,
+      listedCount: 5, uniqueCount: 5, nextPageToken: "more" };
+    const compact = omitHandledGmailCopies(page, "tenant", "group", [key]);
+    expect(compact).toMatchObject({ messages: [extra, fresh], sharedExcludedCount: 1, remainingCount: 2,
+      inWindowCount: 4, knownInWindowCount: 1, listedCount: 5, uniqueCount: 5, nextPageToken: "more" });
+    expect(page.messages).toHaveLength(3);
+    expect(omitHandledGmailCopies(page, "tenant", "other", [key])).toBeUndefined();
+    for (const changed of [{ deliveryHash: "b".repeat(64) }, { receivedAt: "2026-12-15T05:00:01Z" }]) {
+      expect(omitHandledGmailCopies({ ...page, messages: [{ ...row, ...changed }, extra, fresh] }, "tenant", "group", [key])).toBeUndefined();
+    }
+  });
+
+  it("links a delivery only to a matching observed Gmail ID, mailbox time and scanner group", () => {
+    const snapshot = mcpSnapshot("Scan");
+    const reader = "mcp__Gmail__gmail_list_messages_in_window";
+    const source = { messageId: "gmail-a", receivedAt: "2026-12-15T05:00:00Z" };
+    const row = { id: source.messageId, receivedAt: source.receivedAt, deliveryHash: "a".repeat(64) };
+    const step = {
+      type: "tool." + reader, state: "completed", output: { details: { structuredContent: { messages: [row] } } },
+    } as unknown as DurableTurnStep;
+    snapshot.steps.push(step);
+    const key = gmailDeliveryKey(snapshot, reader, "group", source);
+    expect(key).toMatch(/^[a-f0-9]{64}$/);
+    expect(gmailDeliveryKey(snapshot, reader, "other", source)).not.toBe(key);
+    expect(gmailDeliveryKey(snapshot, reader, "group", { ...source, receivedAt: "2026-12-15T05:00:01Z" })).toBeUndefined();
+    expect(gmailDeliveryKey(snapshot, reader, "group", { ...source, messageId: "other" })).toBeUndefined();
+    expect(gmailDeliveryKey(snapshot, "different-reader", "group", source)).toBeUndefined();
+    row.id = "gmail-b";
+    expect(gmailDeliveryKey(snapshot, reader, "group", { ...source, messageId: "gmail-b" })).toBe(key);
+  });
+
   it.each([true, false])("recognizes a Calendar insert rejection only from the admitted Google connector (%s)", async (native) => {
     const connectorId = "connector_google_calendar";
     const remoteName = "google_calendar_create_event";
@@ -259,6 +298,88 @@ describe("durable MCP tool exposure", () => {
       activatedTools: ["mcp__Google_Calendar__list_events"],
       activatedServerIds: ["calendar"],
     });
+  });
+
+  it.each(["oneOf", "anyOf"])("loads just the screening forms for a grouped scanner with %s, keeping the complete form on demand", async (union) => {
+    const server = connectorServer("connect", "Connect", true, "team_chart_get", "Organization chart");
+    const prefix = "work_winning_bid_tracker_";
+    const tool = "mcp__Connect__" + prefix;
+    const form = (action: string, key = "outcome") => ({
+      type: "object", properties: { [key]: { const: action } }, required: [key],
+    });
+    const schema = { type: "object", [union]: [form("exclude"), form("failure"), form("submit_frozen"), form("submit")] };
+    server.cachedTools!.push(
+      { name: prefix + "get_checkpoint", description: "Checkpoint", inputSchema: { type: "object" } },
+      { name: prefix + "settle_intake", description: "Settle", inputSchema: schema },
+      { name: prefix + "register_intake", description: "Register", inputSchema: {
+        type: "object", [union]: [form("metadata_only", "sourceMode"), form("full", "sourceMode")],
+      } },
+    );
+    const tools = new DurableMcpToolExecutor({ execute: vi.fn() }, [server], undefined);
+    const snapshot = mcpSnapshot("Scan");
+    snapshot.runtimeRequest.completionRule = scannerRule();
+    const initial = await tools.turnContext(snapshot);
+    expect(initial).toContain('"const":"exclude"');
+    expect(initial).toContain('"const":"metadata_only"');
+    expect(initial).toContain("For submit_frozen, submit");
+    expect(initial).not.toContain('"const":"submit"');
+    expect(initial).not.toContain('"const":"full"');
+    expect(initial).not.toContain("team_chart_get");
+    const result = await tools.execute(snapshot, {
+      id: "search", type: "tool.tool_search", input: { toolName: "tool_search", arguments: { query: prefix + "settle_intake" } },
+    } as never);
+    expect(result.output).toMatchObject({ activatedTools: [tool + "settle_intake"], content: expect.stringContaining(JSON.stringify(schema)) });
+    const targeted = await tools.execute(snapshot, {
+      id: "action", type: "tool.tool_search",
+      input: { toolName: "tool_search", arguments: { query: prefix + "settle_intake outcome=submit_frozen" } },
+    } as never);
+    const content = record(targeted.output)?.content;
+    expect(content).toContain('"const":"submit_frozen"');
+    expect(content).not.toContain('"const":"submit"');
+    expect(content).not.toContain('"const":"exclude"');
+    const ordinary = await tools.turnContext(mcpSnapshot("Use Connect"));
+    expect(ordinary).toContain('"const":"submit"');
+    expect(ordinary).toContain("team_chart_get");
+  });
+
+  it("lists the verified Gmail coverage form without legacy completion fields", async () => {
+    const server = connectorServer("connect", "Connect", true, "work_winning_bid_tracker_complete_scan", "Complete");
+    const coverage = { type: "object", properties: { gmailCoverage: { type: "object" } }, required: ["gmailCoverage"], additionalProperties: false };
+    server.cachedTools![0]!.inputSchema = { anyOf: [coverage, { properties: { queuedCount: { type: "integer" } } }] };
+    const tools = new DurableMcpToolExecutor({ execute: vi.fn() }, [server], undefined);
+    const snapshot = mcpSnapshot("Use Connect");
+    snapshot.runtimeRequest.completionRule = scannerRule();
+    const initial = await tools.turnContext(snapshot);
+    expect(initial).toContain(JSON.stringify(coverage));
+    expect(initial).not.toContain("queuedCount");
+  });
+
+  it("does not guess between ambiguous connector names or narrow natural-language searches", () => {
+    const names = [{ name: "mcp__a__get_message" }, { name: "mcp__b__get_message" }];
+    expect(exactConnectorTools(names, "get_message")).toBeUndefined();
+    expect(exactConnectorTools(names, "mcp__b__get_message")).toEqual([names[1]]);
+    expect(exactConnectorTools(names, "get_message latest unread email")).toBeUndefined();
+  });
+
+  it("returns just the requested connector actions, including a shared tool prefix", async () => {
+    const names = ["start_scan", "get_scan_status", "complete_scan", "settle_intake", "list_pending_transfers"];
+    const server = connectorServer("connect", "Connect", true, "example", "example");
+    server.cachedTools = names.map(name => ({
+      name: "work_winning_bid_tracker_" + name,
+      description: "Bid tracker scan, intake and transfer instructions",
+      inputSchema: { type: "object", properties: {} },
+    }));
+    const tools = new DurableMcpToolExecutor({ execute: vi.fn() }, [server], undefined);
+    const search = async (query: string) => (await tools.execute(mcpSnapshot("Check Connect"), {
+      id: "search", type: "tool.tool_search", input: { toolName: "tool_search", arguments: { connector: "connect", query } },
+    } as never)).output;
+    const prefix = "mcp__Connect__work_winning_bid_tracker_";
+    expect(await search("work_winning_bid_tracker_list_pending_transfers"))
+      .toMatchObject({ activatedTools: [prefix + "list_pending_transfers"] });
+    expect(await search("work_winning_bid_tracker start_scan get_scan_status complete_scan"))
+      .toMatchObject({ activatedTools: names.slice(0, 3).map(name => prefix + name) });
+    expect(await search(prefix + "start_scan, " + prefix + "complete_scan"))
+      .toMatchObject({ activatedTools: [prefix + "start_scan", prefix + "complete_scan"] });
   });
 
   it("accepts a connector display name when the model does not return its id", async () => {
@@ -1162,6 +1283,16 @@ function connectorServer(
       annotations: { readOnlyHint: true, idempotentHint: true },
     }],
     trustReadOnlyAnnotations: true,
+  };
+}
+
+function scannerRule() {
+  const tool = "mcp__Connect__work_winning_bid_tracker_";
+  return {
+    startTool: tool + "start_scan", finishTool: tool + "complete_scan", idField: "id",
+    coverage: { checkpointTool: tool + "get_checkpoint", targetPath: ["scanPlan", "through"],
+      checkpointPath: ["completedThrough"], finishedPath: ["checkpoint", "completedThrough"], readyPath: ["scanPlan", "status"], readyValue: "ready",
+      mailScan: { connectorId: "connect", groupId: "7ad3c7d2-71fb-4597-a683-e1e799a1a557", through: "2026-12-15T05:00:00Z" } },
   };
 }
 

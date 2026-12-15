@@ -119,6 +119,36 @@ describe("Google connector tool policy", () => {
     await expect(read(bounds)).resolves.toMatchObject({ messages: [], nextPageToken: null });
   });
 
+  it("screens a Gmail page in one metadata pass and only matches complete shared headers", async () => {
+    const ids = ["a", "b", "revision", "missing", "ambiguous", "bad"];
+    const fetcher = vi.fn(async (url: string) => {
+      const request = new URL(url);
+      if (request.pathname.endsWith("/messages")) return Response.json({ messages: ids.map(id => ({ id })) });
+      expect(request.searchParams.get("format")).toBe("metadata");
+      expect(request.searchParams.getAll("metadataHeaders")).toEqual(["From", "Subject", "Message-ID", "Date"]);
+      const id = request.pathname.split("/").at(-1)!;
+      const headers = [
+        { name: "FROM", value: "client@example.org" },
+        { name: "Subject", value: id === "revision" ? "Revised" : "Invitation" },
+        { name: "Date", value: "Thu, 1 Jan 1970 00:00:00 +0000" },
+        { name: "To", value: id + "@private.test" },
+      ];
+      if (id !== "missing") headers.push({ name: "Message-ID", value: id === "bad" ? "bad" : "<unique@example.org>" });
+      if (id === "ambiguous") headers.push({ name: "Message-ID", value: "<other@example.org>" });
+      return Response.json({ id, internalDate: String(100 + ids.indexOf(id)), payload: { headers } });
+    });
+    vi.stubGlobal("fetch", fetcher);
+    const result = await executeGoogleTool("gmail", "read", "gmail_list_messages_in_window", "token", {
+      windowStart: new Date(0).toISOString(), windowEnd: new Date(200).toISOString(), triageHeaders: true,
+    }, null, [GMAIL_READ]) as { messages: Array<{ deliveryHash?: string }> };
+    expect(fetcher).toHaveBeenCalledTimes(ids.length + 1);
+    expect(result.messages[0]).toMatchObject({ from: "client@example.org", subject: "Invitation", deliveryHash: expect.stringMatching(/^[a-f0-9]{64}$/) });
+    expect(result.messages[0]!.deliveryHash).toBe(result.messages[1]!.deliveryHash);
+    expect(result.messages[2]!.deliveryHash).not.toBe(result.messages[0]!.deliveryHash);
+    for (const message of result.messages.slice(3)) expect(message).not.toHaveProperty("deliveryHash");
+    expect(JSON.stringify(result)).not.toContain("private.test");
+  });
+
   it("accepts a complete Unicode body reported in characters, and rejects truncated text", async () => {
     const body = "The café is open.";
     const message = (size: number) => Response.json({ id: "m", internalDate: "123", payload: {

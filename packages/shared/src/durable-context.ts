@@ -648,6 +648,12 @@ export const ToolCompletionRuleSchema = z.object({
     finishedPath: z.array(z.string().min(1).max(64)).min(1).max(6),
     readyPath: z.array(z.string().min(1).max(64)).min(1).max(6),
     readyValue: z.string().min(1).max(64),
+    mailScan: z.object({
+      connectorId: z.string().min(1),
+      groupId: z.string().uuid(),
+      through: z.string().datetime(),
+      handledCopies: z.array(z.string().regex(/^[0-9a-f]{64}$/)).max(250).optional(),
+    }).strict().optional(),
   }).strict().optional(),
 }).strict().refine(rule => rule.startTool !== rule.finishTool);
 export type ToolCompletionRule = z.infer<typeof ToolCompletionRuleSchema>;

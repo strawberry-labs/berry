@@ -6,6 +6,8 @@ import {
   McpConnectionError,
   McpToolError,
   withMcpOperation,
+  scopedGmailDeliveryKey,
+  localGmailCopyKey,
   isOfficialBerryCrawlServer,
   mcpServerSpecsFromJson,
   type McpServerSpec,
@@ -14,6 +16,7 @@ import {
   BROWSER_HANDOFF_TOOL,
   BrowserSessionReceiptSchema,
   parseAdmittedRuntimeRequest,
+  ToolCompletionRuleSchema,
   GoogleCalendarInsertRejectionSchema,
   GoogleMcpReconnectSchema,
   isStoredMcpCredentialRef,
@@ -127,14 +130,19 @@ export class DurableMcpToolExecutor implements DurableTurnToolExecutor {
         : inherited;
     }
     const visible = this.#visibleToolNames(snapshot, context);
-    const ready = tools.filter((tool) => visible.has(tool.name));
+    const scanner = ToolCompletionRuleSchema.safeParse(snapshot.runtimeRequest.completionRule).data?.coverage?.mailScan;
+    const ready = tools.filter((tool) => visible.has(tool.name) && (!scanner || Number.isFinite(scanPriority(tool.name))));
+    if (scanner) ready.sort((a, b) => scanPriority(a.name) - scanPriority(b.name));
     const lines: string[] = [];
-    let budget = CONNECTOR_CONTEXT_SCHEMA_CHARACTERS;
+    // The grouped catalog drops unrelated tools and keeps the frequent scan,
+    // claim and read forms together to avoid a second discovery round.
+    let budget = scanner ? 20_000 : CONNECTOR_CONTEXT_SCHEMA_CHARACTERS;
     let withoutSchema = 0;
     for (const tool of ready) {
       if (connectorSchemaGiven(snapshot, tool.name)) continue;
-      const schema = JSON.stringify(jsonValue(tool.parameters));
-      const line = `- ${tool.name}: ${tool.description}\n  input schema: ${schema}`;
+      const preview = scanner ? intakePreview(tool.name, tool.parameters) : undefined;
+      const schema = JSON.stringify(jsonValue(preview?.schema ?? tool.parameters));
+      const line = `- ${tool.name}: ${tool.description}${preview?.hint ?? ""}\n  input schema: ${schema}`;
       if (line.length <= budget) {
         lines.push(line);
         budget -= line.length;
@@ -144,7 +152,7 @@ export class DurableMcpToolExecutor implements DurableTurnToolExecutor {
       }
     }
     const section = [
-      `Connectors available to this task: ${catalog.join(", ")}. Call tool_search to find their tools, then run a found tool with use_tool.`,
+      `Connectors available to this task: ${catalog.join(", ")}. Run ready tools with use_tool. Use tool_search only for missing tools or schemas.`,
       ...(lines.length > 0 ? ["Connector tools ready now (run with use_tool, passing the exact name and arguments that match the schema):", ...lines] : []),
       ...(withoutSchema > 0 ? [`Call tool_search for the input schema of the ${withoutSchema} tool${withoutSchema === 1 ? "" : "s"} listed without one.`] : []),
       ...berryCrawlBrowserGuidance(context.servers, tools.map((tool) => tool.name)),
@@ -389,7 +397,13 @@ export class DurableMcpToolExecutor implements DurableTurnToolExecutor {
     const resumed = this.base.stageAssociatedInputFiles ? resumableConnectorImport(snapshot, step, toolName) : null;
     const managed = isStoredMcpCredentialRef(server.id, server.credentialKey);
     const refreshedRead = lastWriteBeforeReviewedRead(snapshot, step, server);
-    const args = record(step.input.arguments) ?? {};
+    const inputArgs = record(step.input.arguments) ?? {};
+    const rule = ToolCompletionRuleSchema.safeParse(snapshot.runtimeRequest.completionRule).data;
+    const mailScan = rule?.coverage?.mailScan;
+    const gmail = mailScan && context.servers.find(candidate =>
+      candidate.id === "connector_gmail" && usesNativeGoogleOAuth(candidate, snapshot.userId));
+    const gmailReader = gmail && `mcp__${sanitizeName(gmail.name)}__gmail_list_messages_in_window`;
+    const args = gmailReader === toolName ? { ...inputArgs, triageHeaders: true } : inputArgs;
     const executeTool = () => {
       if (refreshedRead) {
         return context.source.executeReviewedRead(server.id, refreshedRead.wireName, args, mcpStepSignal(step, signal) ?? AbortSignal.timeout(60_000));
@@ -401,11 +415,31 @@ export class DurableMcpToolExecutor implements DurableTurnToolExecutor {
       }
       return signal || reportProgress ? tool.execute(callId, args as never, signal, reportProgress) : tool.execute(callId, args as never);
     };
-    const result = await withMcpOperation(step.id, async () => resumed
+    const tracker = mailScan && server.id === mailScan.connectorId
+      && rule?.startTool === `mcp__${sanitizeName(server.name)}__work_winning_bid_tracker_start_scan`;
+    const deliveryKey = tracker && gmailReader && toolName.endsWith("__work_winning_bid_tracker_register_intake")
+        && args.sourceMode === "metadata_only"
+      ? gmailDeliveryKey(snapshot, gmailReader, mailScan.groupId, args.source)
+      : undefined;
+    const operation = {
+      id: step.id,
+      ...((!mailScan || tracker) && /__work_winning_bid_tracker_(?:get_checkpoint|start_scan|complete_scan|claim_intakes)$/.test(toolName)
+        ? { runStartedAt: mailScan?.through ?? snapshot.createdAt } : {}),
+      ...(deliveryKey ? { deliveryKey } : {}),
+    };
+    const rawResult = await withMcpOperation(operation, async () => resumed
       ? { content: [], details: resumed.details }
       : managed || usesNativeGoogleOAuth(server, snapshot.userId)
         ? await this.#runManagedMcp(snapshot, server, executeTool, managed ? undefined : toolName, step.retryClass === "read_only")
         : await executeTool());
+    const compact = gmailReader === toolName && mailScan?.handledCopies?.length
+      ? omitHandledGmailCopies(record(rawResult.details)?.structuredContent, snapshot.tenantId, mailScan.groupId, mailScan.handledCopies)
+      : undefined;
+    const result = compact ? {
+      ...rawResult,
+      content: [{ type: "text" as const, text: JSON.stringify(compact, (key, value) => key === "deliveryHash" ? undefined : value) }],
+      details: { ...record(rawResult.details), structuredContent: compact },
+    } : rawResult;
     const fullText = result.content.flatMap((part) =>
       part.type === "text" && typeof part.text === "string" ? [part.text] : []
     ).join("\n");
@@ -680,6 +714,9 @@ export class DurableMcpToolExecutor implements DurableTurnToolExecutor {
     const input = record(step.input.arguments) ?? {};
     const query = stringValue(input.query);
     if (!query) throw new Error("tool_search requires a non-empty query describing the connector capability needed");
+    const selection = ToolCompletionRuleSchema.safeParse(snapshot.runtimeRequest.completionRule).data?.coverage?.mailScan
+      ? /^((?:mcp__[a-z0-9_-]+__)?work_winning_bid_tracker_settle_intake)\s+outcome=([a-z_]+)$/i.exec(query.trim())
+      : null;
     const connectorId = stringValue(input.connector);
     const normalizedConnectorId = connectorId ? normalizeCatalogIdentity(connectorId) : null;
     const exactConnector = connectorId
@@ -719,6 +756,8 @@ export class DurableMcpToolExecutor implements DurableTurnToolExecutor {
       const candidateTools = context.source.listTools().filter((tool) =>
         this.#serverForTool(tool.name, candidates) !== undefined
       );
+      const exact = exactConnectorTools(candidateTools, selection?.[1] ?? query);
+      if (exact) return { matches: exact.slice(0, limit), missed: false };
       let found: ReturnType<McpToolSource["listTools"]> = [];
       if (connector) {
         found = connectorToolMatches(candidateTools, query, limit);
@@ -759,7 +798,11 @@ export class DurableMcpToolExecutor implements DurableTurnToolExecutor {
     const content = activatedTools.length > 0
       ? [
           'Connector tools found. Run one with use_tool: {"tool": "<name>", "arguments": {...}} using arguments that match its input schema.',
-          ...matches.map((tool) => `- ${tool.name}: ${tool.description}\n  input schema: ${JSON.stringify(jsonValue(tool.parameters))}`),
+          ...matches.map((tool) => {
+            const preview = selection && matches.length === 1 && tool.name.endsWith("__work_winning_bid_tracker_settle_intake")
+              ? intakePreview(tool.name, tool.parameters, selection[2]) : undefined;
+            return `- ${tool.name}: ${tool.description}${preview?.hint ?? ""}\n  input schema: ${JSON.stringify(jsonValue(preview?.schema ?? tool.parameters))}`;
+          }),
         ].join("\n")
       : `No authorized connector tools matched that capability. Retry with one connector id from: ${connectorCatalog.map((item) => `${item.id} (${item.name})`).join(", ")}.`;
     return {
@@ -787,6 +830,11 @@ export class DurableMcpToolExecutor implements DurableTurnToolExecutor {
       }
     }
     const selectedServerIds = explicitlyMentionedMcpServerIds(snapshot, context.servers);
+    const scanner = ToolCompletionRuleSchema.safeParse(snapshot.runtimeRequest.completionRule).data?.coverage?.mailScan;
+    if (scanner) {
+      selectedServerIds.add(scanner.connectorId);
+      selectedServerIds.add("connector_gmail");
+    }
     // Model history survives across turns, so keep previously discovered
     // connector schemas visible when those historical tool names remain in it.
     for (const toolName of persistedMcpToolNames(snapshot)) {
@@ -1054,6 +1102,49 @@ function deferredMcpToolError(toolName: string): string {
   return `MCP tool ${toolName} has not been found in this conversation yet. Call tool_search for it to get its input schema, then run it with use_tool.`;
 }
 
+// Compact only a native Gmail page that reconfirms the same local ID,
+// receive time AND header digest. Keep Gmail totals and its cursor unchanged.
+// Registered IDs have already been removed by the window reader.
+export function omitHandledGmailCopies(page: unknown, tenantId: string, groupId: string, handled: readonly string[]) {
+  const data = record(page);
+  const rows = data?.messages;
+  if (!data || !Array.isArray(rows) || !handled.length || data.remainingCount !== rows.length
+    || typeof data.knownInWindowCount !== "number" || data.knownInWindowCount + rows.length !== data.inWindowCount) return;
+  const verified = new Set(handled);
+  const remaining = rows.filter(value => {
+    const row = record(value);
+    if (typeof row?.id !== "string" || typeof row.receivedAt !== "string"
+      || typeof row.deliveryHash !== "string" || !/^[a-f0-9]{64}$/.test(row.deliveryHash)) return true;
+    const key = scopedGmailDeliveryKey(tenantId, groupId, row.deliveryHash);
+    return !verified.delete(localGmailCopyKey(key, row.id, Date.parse(row.receivedAt)));
+  });
+  const sharedExcludedCount = rows.length - remaining.length;
+  if (!sharedExcludedCount) return;
+  return {
+    ...data, messages: remaining, remainingCount: remaining.length, sharedExcludedCount,
+    coverageNote: "These confirmed shared copies are included in inWindowCount. Add sharedExcludedCount once to this page's pre-registration exclusions.",
+  };
+}
+
+// Only a verified observation in this same run can provide the delivery identity.
+// Never ask the model to invent or transcribe a digest, or share a mailbox ID.
+export function gmailDeliveryKey(snapshot: DurableTurnSnapshot, reader: string, groupId: string, source: unknown) {
+  const message = record(source);
+  if (typeof message?.messageId !== "string" || typeof message.receivedAt !== "string") return;
+  for (let index = snapshot.steps.length - 1; index >= 0; index--) {
+    const step = snapshot.steps[index]!;
+    if (step.state !== "completed" || step.error || step.outcomeCertainty === "unknown" || step.type !== "tool." + reader) continue;
+    const output = record(step.output);
+    if (output?.suppressed || output?.isError) continue;
+    const rows = record(record(output?.details)?.structuredContent)?.messages;
+    if (!Array.isArray(rows)) continue;
+    const row = rows.find(item => item?.id === message.messageId && Date.parse(item.receivedAt) === Date.parse(String(message.receivedAt)));
+    if (typeof row?.deliveryHash === "string" && /^[a-f0-9]{64}$/.test(row.deliveryHash)) {
+      return scopedGmailDeliveryKey(snapshot.tenantId, groupId, row.deliveryHash);
+    }
+  }
+}
+
 function usesNativeGoogleOAuth(server: McpServerSpec, userId: string): boolean {
   return server.trustReadOnlyAnnotations === true
     && GoogleMcpReconnectSchema.shape.connectorId.safeParse(server.id).success
@@ -1145,6 +1236,77 @@ function isDeferredMcpToolFailure(step: DurableTurnStep, toolName: string): bool
   return step.error === deferredMcpToolError(toolName)
     || step.error === `MCP tool ${toolName} was deferred because its connector schema was not active. The connector is now enabled for the next model call; retry the tool with the provided schema.`
     || step.error === `MCP tool ${toolName} is deferred. Call tool_search for the required connector capability first.`;
+}
+
+// Keep the common screening forms in the initial context. The full live
+// connector definition stays available through tool_search and for execution.
+function intakePreview(name: string, parameters: unknown, outcome?: string): { schema: unknown; hint: string } | undefined {
+  const register = name.endsWith("__work_winning_bid_tracker_register_intake");
+  const completion = name.endsWith("__work_winning_bid_tracker_complete_scan");
+  if (!register && !completion && !name.endsWith("__work_winning_bid_tracker_settle_intake")) return;
+  const schema = record(parameters);
+  const union = Array.isArray(schema?.anyOf) ? "anyOf" : "oneOf";
+  const forms = schema?.[union];
+  if (!Array.isArray(forms)) return;
+  if (completion) {
+    const gmail = forms.filter(form => form?.additionalProperties === false && form.properties?.gmailCoverage
+      && Array.isArray(form.required) && form.required.includes("gmailCoverage"));
+    if (gmail.length !== 1 || JSON.stringify(gmail[0]).includes('"$ref"')) return;
+    return { schema: gmail[0], hint: " Gmail coverage form shown." };
+  }
+  const field = register ? "sourceMode" : "outcome";
+  const actions = forms.map(form => form?.properties?.[field]?.const);
+  if (!actions.every(action => typeof action === "string")) return;
+  if (outcome) {
+    const selected = forms.filter((_, index) => actions[index] === outcome);
+    if (selected.length !== 1) return;
+    return { schema: { ...schema, [union]: selected }, hint: ` Form for ${outcome} only. Search the exact tool name alone for all forms.` };
+  }
+  const initial = register ? ["metadata_only"] : ["exclude", "failure", "relevance_confirmed", "renew"];
+  const included = forms.filter((_, index) => initial.includes(actions[index]!));
+  if (!included.length || included.length === forms.length) return;
+  const other = actions.filter(action => !initial.includes(action));
+  return {
+    // The strict registration branch already contains all of its own fields.
+    // Its parent can repeat the full attachment manifest in properties.source.
+    schema: register && included.length === 1 && included[0]?.additionalProperties === false
+      && !JSON.stringify(included[0]).includes('"$ref"')
+      ? included[0] : { ...schema, [union]: included },
+    hint: register
+      ? " Initial registration form shown. Search the exact tool name for other modes."
+      : ` Screening forms shown. For ${other.join(", ")}, use tool_search with the needed outcome, e.g. "work_winning_bid_tracker_settle_intake outcome=${other[0]}".`,
+  };
+}
+
+function scanPriority(name: string): number {
+  const wire = name.slice(name.lastIndexOf("__") + 2);
+  if (wire === "gmail_list_messages_in_window") return 0;
+  if (wire === "gmail_read_message") return 2;
+  if (/^work_winning_bid_tracker_(get_checkpoint|start_scan|register_intake|settle_intake)$/.test(wire)) return 1;
+  if (/^work_winning_bid_tracker_(complete_scan|claim_intakes|get_scan_status|list_pending_transfers)$/.test(wire)) return 2;
+  if (/^gmail_(get_messages_metadata|get_thread|get_message|get_attachment)$/.test(wire)) return 3;
+  if (wire.startsWith("work_winning_bid_tracker_") && !/(?:portal_intakes?|identify_rfp|submit_rfp)$/.test(wire)) return 4;
+  return Infinity;
+}
+
+// Handle explicit names (including "prefix action_one action_two") before
+// fuzzy ranking. Fall back to discovery if any requested name is unknown.
+export function exactConnectorTools<T extends { name: string }>(tools: readonly T[], query: string): T[] | undefined {
+  const words = query.trim().toLowerCase().split(/[\s,]+/);
+  if (!words.every(word => /^[a-z][a-z0-9_-]*_[a-z0-9_-]+$/.test(word))) return;
+  const byName = new Map<string, T | null>();
+  for (const tool of tools) {
+    const name = tool.name.toLowerCase();
+    byName.set(name, tool);
+    const short = name.replace(/^mcp__[a-z0-9_-]+?__/, "");
+    if (short !== name) byName.set(short, byName.has(short) ? null : tool);
+  }
+  const prefix = words[0]!;
+  const names = words.length > 1 && !byName.has(prefix)
+    ? words.slice(1).map(action => prefix + "_" + action)
+    : words;
+  if (names.some(name => !byName.get(name))) return;
+  return [...new Set(names.map(name => byName.get(name)!))];
 }
 
 function connectorToolMatches<T extends { name: string; description?: string }>(

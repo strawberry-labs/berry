@@ -177,6 +177,7 @@ const gmailTools: ToolDefinition[] = [
     pageToken: string("Continuation token from the previous page."),
     knownMessageBatches: { type: "array", items: object({ ids: stringArray("Previously recorded message IDs.", 100), sha256: string("SHA-256 of the JSON array of IDs.") }, ["ids", "sha256"]), description: "Optional exact receipt batches from a prior processing step. Copy each ids and sha256 pair unchanged. Matching messages count toward coverage and are omitted from the remaining work." },
     coveredThrough: string("Optional previous checkpoint, used to count messages before it in this window.", { format: "date-time" }),
+    triageHeaders: boolean("Return compact From and Subject with each remaining ID for initial screening. Missing or ambiguous headers require review. No body, files or recipients."),
     maxResults: integer("Maximum Gmail results per page. Defaults to 100.", 1, 100),
   }, ["windowStart", "windowEnd"]), "read", { any: [SCOPE.gmailRead, SCOPE.gmailModify] }, listGmailMessagesInWindow),
   tool("gmail_get_thread", "Get a Gmail thread and its messages.", gmailGetSchema("threadId"), "read", { any: [SCOPE.gmailRead, SCOPE.gmailModify] }, (token, input) => googleJson(token, gmailUrl(`users/me/threads/${encodeURIComponent(requiredString(input.threadId, "threadId"))}`, gmailGetQuery(input)))),
@@ -581,6 +582,24 @@ async function getGmailMetadataBatch(token: string, input: Record<string, unknow
   return { messages };
 }
 
+// Keep delivery-specific fields (To, BCC, Gmail ID and internalDate) out of the
+// match. Never generate a shared identity from a subject or sender alone.
+export function gmailTriage(headers: Array<{ name: string; value: string }>) {
+  const single = (name: string) => {
+    const matches = headers.filter(header => header.name.toLowerCase() === name);
+    return matches.length === 1 ? matches[0]!.value.trim() : undefined;
+  };
+  const from = single("from");
+  const subject = single("subject");
+  const sent = single("date");
+  const messageId = single("message-id");
+  const deliveryHash = messageId && /^<[^<>@\s]+@[^<>@\s]+>$/.test(messageId)
+    && from && subject !== undefined && sent && Number.isFinite(Date.parse(sent))
+    ? createHash("sha256").update(JSON.stringify([messageId, from, subject, sent])).digest("hex")
+    : undefined;
+  return compact({ from, subject, deliveryHash });
+}
+
 async function listGmailMessagesInWindow(token: string, input: Record<string, unknown>) {
   const timestamp = (key: string) => {
     const text = requiredString(input[key], key);
@@ -620,16 +639,23 @@ async function listGmailMessagesInWindow(token: string, input: Record<string, un
   const nextPageToken = optionalString(result.nextPageToken) ?? null;
   if (nextPageToken && nextPageToken === pageToken) throw new Error("Gmail repeated the same continuation token");
   const ids = [...new Set(listed.map((message) => requiredString(record(message)?.id, "Gmail message ID")))];
+  const metadataHeaders = optionalBoolean(input.triageHeaders) ? ["From", "Subject", "Message-ID", "Date"] : [];
   const messages: Array<{ id: string; receivedAt: string }> = [];
   for (let index = 0; index < ids.length; index += 25) {
-    const batch = await getGmailMetadataBatch(token, { messageIds: ids.slice(index, index + 25), metadataHeaders: [] });
+    const batch = await getGmailMetadataBatch(token, { messageIds: ids.slice(index, index + 25), metadataHeaders });
     for (const message of batch.messages) {
       if (!("internalDate" in message) || typeof message.internalDate !== "string" || !/^\d+$/.test(message.internalDate)) {
         throw new Error("Could not verify every Gmail receive time. Retry this page before completing coverage.");
       }
       const received = Number(message.internalDate);
       if (!Number.isSafeInteger(received) || !Number.isFinite(new Date(received).getTime())) throw new Error("Gmail returned an invalid receive time");
-      if (received >= start && received < end) messages.push({ id: String(message.id), receivedAt: new Date(received).toISOString() });
+      if (received < start || received >= end) continue;
+      const id = String(message.id);
+      messages.push({
+        id,
+        receivedAt: new Date(received).toISOString(),
+        ...(metadataHeaders.length && !known.has(id) ? gmailTriage(message.headers) : {}),
+      });
     }
   }
   const remaining = messages.filter(message => !known.has(message.id));

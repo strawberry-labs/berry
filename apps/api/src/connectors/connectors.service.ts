@@ -14,7 +14,7 @@ import {
   type McpOAuthState,
   type McpServerSpec,
 } from "@berry/local-agent";
-import { McpConnectionError, McpToolSource, type McpResolvedCredential } from "@berry/local-agent/mcp";
+import { McpConnectionError, McpToolSource, withMcpOperation, type McpResolvedCredential } from "@berry/local-agent/mcp";
 import {
   ConnectorSecretEnvelopeSchema,
   ConnectorSchema,
@@ -925,7 +925,7 @@ export class ConnectorsService {
     return servers;
   }
 
-  async isScheduledMailboxIdle(tenantId: string, userId: string, gate: { connectorId: string; checkpointTool: string; overlapSeconds?: number; deliveryDelaySeconds?: number }): Promise<boolean> {
+  async isScheduledMailboxIdle(tenantId: string, userId: string, gate: { connectorId: string; checkpointTool: string; overlapSeconds?: number; deliveryDelaySeconds?: number; deliveryGroupId?: string; through?: string; onHandled?: (keys: string[]) => void }): Promise<boolean> {
     const servers = await this.runtime(tenantId, userId, { onlyConnectorId: gate.connectorId });
     const server = servers.find((entry) => entry.id === gate.connectorId && entry.transport !== "stdio");
     if (!server) {
@@ -945,10 +945,42 @@ export class ConnectorsService {
       const connection = await this.#connection(tenantId, row.id, userId);
       if (!connection || ["revoked", "reauth_required"].includes(connection.status)) throw new ScheduledConnectionRequired("Gmail needs to be connected for this account.");
       if (connection.status !== "connected") return false;
-      return await idleMailboxSince(envelope.result, connection.account_email, async (args) => {
-        const token = await this.#googleAccessToken(tenantId, row, connection);
-        return executeGoogleTool("gmail", "read", "gmail_search_messages", token, args, connection.account_email, connection.granted_scopes ?? []);
-      }, gate);
+      const [gmail] = await this.runtime(tenantId, userId, { onlyConnectorId: BUILT_INS.gmail.id });
+      if (!gmail?.credential) return false;
+      const read = async (name: "gmail_search_messages" | "gmail_get_messages_metadata", args: Record<string, unknown>) => {
+        const response = await this.handleGoogleMcp("Bearer " + gmail.credential, "gmail", {
+          jsonrpc: "2.0", id: randomUUID(), method: "tools/call", params: { name, arguments: args },
+        });
+        const body = requiredObject(response.body, "Gmail MCP response");
+        const result = requiredObject(body.result, "Gmail MCP result");
+        if (result.isError || response.status !== 200) {
+          if (result.isError && requiredObject(result.structuredContent ?? {}, "Gmail error").code === "berry_google_reauth_required")
+            throw new ScheduledConnectionRequired("Gmail needs to be connected for this account.");
+          return null;
+        }
+        return result.structuredContent;
+      };
+      // Keep batches paced on high-volume inboxes. Headers within a batch
+      // still use the Gmail connector's concurrent read pool.
+      let nextBatchAt = 0;
+      const groupId = gate.deliveryGroupId;
+      return await idleMailboxSince(envelope.result, connection.account_email,
+        args => read("gmail_search_messages", args), gate, Date.now(),
+        groupId && gate.checkpointTool === "work_winning_bid_tracker_get_checkpoint" ? {
+          tenantId, groupId,
+          ...(gate.onHandled ? { onHandled: gate.onHandled } : {}),
+          headers: async (ids) => {
+            const wait = nextBatchAt - Date.now();
+            if (wait > 0) await delay(wait);
+            nextBatchAt = Date.now() + ids.length * 210;
+            return read("gmail_get_messages_metadata", { messageIds: ids, metadataHeaders: ["From", "Subject", "Message-ID", "Date"] });
+          },
+          confirm: async (id, checkDeliveryKeys) => {
+            const proof = await withMcpOperation({ id, checkDeliveryKeys }, () =>
+              source.executeReviewedRead(server.id, gate.checkpointTool, {}, AbortSignal.timeout(15_000)));
+            return requiredObject(proof.details?.structuredContent, "delivery check").result;
+          },
+        } : undefined);
     } finally {
       await source.close();
     }
@@ -1016,7 +1048,7 @@ export class ConnectorsService {
         connection.granted_scopes ?? [],
         artifactImporter ? { artifactImporter } : {},
       );
-      return { status: 200, body: { jsonrpc: "2.0", id: rpc.id, result: { content: [{ type: "text", text: googleToolText(result) }], structuredContent: result, isError: false } } };
+      return { status: 200, body: { jsonrpc: "2.0", id: rpc.id, result: { content: [{ type: "text", text: googleToolText(name, result) }], structuredContent: result, isError: false } } };
     } catch (cause) {
       if (cause instanceof GoogleReconnectRequired) {
         return { status: 200, body: { jsonrpc: "2.0", id: rpc.id, result: {
@@ -1672,7 +1704,7 @@ function rpcError(id: string | number | null, code: number, message: string) { r
 function requiredObject(value: unknown, name: string): Record<string, unknown> { if (!value || typeof value !== "object" || Array.isArray(value)) throw new BadRequestException(`${name} is required`); return value as Record<string, unknown>; }
 function requiredTokenString(value: unknown, name: string): string { if (typeof value !== "string" || !value.trim()) throw new BadRequestException(`${name} is required`); return value; }
 function isUuid(value: unknown): value is string { return typeof value === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value); }
-function googleToolText(result: unknown): string {
+function googleToolText(name: string, result: unknown): string {
   if (result && typeof result === "object" && !Array.isArray(result)) {
     const artifact = (result as Record<string, unknown>).artifact;
     if (artifact && typeof artifact === "object" && !Array.isArray(artifact)) {
@@ -1693,7 +1725,10 @@ function googleToolText(result: unknown): string {
       });
     }
   }
-  return JSON.stringify(result);
+  // The worker reads delivery hashes from structuredContent. The model only
+  // needs the triage fields and the mailbox-local IDs for registration.
+  if (name !== "gmail_list_messages_in_window") return JSON.stringify(result);
+  return JSON.stringify(result, (key, value) => key === "deliveryHash" ? undefined : value);
 }
 
 async function googleTokenRequest(body: Record<string, string>): Promise<Record<string, unknown>> {
