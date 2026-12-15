@@ -27,6 +27,25 @@ function scenario() {
 }
 
 describe("no-model check on delayed Gmail schedules", () => {
+  it("keeps exact bounds for a primary when Gmail search indexes a message in a neighboring minute", async () => {
+    const { run, timing, message, headers, search, confirm, checkpoint } = scenario();
+    timing.deliveryDelaySeconds = 0;
+    const end = Date.parse(timing.through);
+    const from = Date.parse(checkpoint.completedThrough);
+    headers.mockResolvedValueOnce({ messages: [
+      { ...message("one"), internalDate: String(from - 35_000) },
+      { ...message("two"), internalDate: String(end) },
+    ] });
+    expect(await run()).toBe(true);
+    expect(search.mock.calls[0]?.[0].query).toContain(`after:${from / 1000 - 120} before:${end / 1000 + 120}`);
+    headers.mockResolvedValueOnce({ messages: [
+      { ...message("one"), internalDate: String(end - 35_000) },
+      { ...message("two"), internalDate: String(end + 10_000) },
+    ] });
+    expect(await run()).toBe(false);
+    expect(confirm).not.toHaveBeenCalled();
+  });
+
   it("skips a complete batch of shared copies using only opaque keys and a fresh receipt", async () => {
     const { run, search, headers, confirm } = scenario();
     expect(await run()).toBe(true);
@@ -85,6 +104,8 @@ describe("no-model check on delayed Gmail schedules", () => {
     const { run, search, page, timing, headers } = scenario();
     timing.deliveryDelaySeconds = 0;
     expect(await run()).toBe(false);
+    expect(headers).toHaveBeenCalledExactlyOnceWith(["one", "two"]);
+    headers.mockClear();
     timing.deliveryDelaySeconds = 3600;
     for (const value of [{ ...page, nextPageToken: "more" }, { ...page, resultSizeEstimate: 3 },
       { ...page, messages: [{ id: "one" }, { id: "one" }] }]) {

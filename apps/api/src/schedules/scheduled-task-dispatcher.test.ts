@@ -61,7 +61,7 @@ describe("scheduled task dispatcher", () => {
     expect(await idleMailboxSince({ ...checkpoint, activity: { ...checkpoint.activity, hasPendingWork: true } }, email, search)).toBe(false);
     expect(search).not.toHaveBeenCalled();
     expect(await idleMailboxSince(checkpoint, email, search)).toBe(true);
-    expect(search).toHaveBeenCalledWith({ query: "after:" + (Math.floor(Date.parse(checkpoint.completedThrough) / 1000) - 1) + " -in:spam -in:trash", maxResults: 1, includeSpamTrash: false });
+    expect(search).toHaveBeenCalledWith({ query: "after:" + (Math.floor(Date.parse(checkpoint.completedThrough) / 1000) - 120) + " -in:spam -in:trash", maxResults: 1, includeSpamTrash: false });
     for (const page of [{ messages: [{ id: "new_message" }] }, { nextPageToken: "next" }, {}, { messages: [], resultSizeEstimate: 1 }]) {
       search.mockResolvedValue(page);
       expect(await idleMailboxSince(checkpoint, email, search)).toBe(false);
@@ -74,7 +74,7 @@ describe("scheduled task dispatcher", () => {
     const through = "2026-12-15T05:00:00.000Z";
     const dispatch = Date.parse("2026-12-15T06:35:00Z");
     expect(await idleMailboxSince(checkpoint, email, search, { deliveryDelaySeconds: 3600, through }, dispatch)).toBe(true);
-    expect(search).toHaveBeenCalledWith(expect.objectContaining({ query: expect.stringContaining("before:" + (Date.parse(through) / 1000 + 1)) }));
+    expect(search).toHaveBeenCalledWith(expect.objectContaining({ query: expect.stringContaining("before:" + (Date.parse(through) / 1000 + 120)) }));
   });
   it("admits through the ordinary agent path with owner identity and a stable operation ID", async () => {
     const { claim, repo, agent, dispatcher } = fixture();

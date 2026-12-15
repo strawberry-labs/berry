@@ -600,6 +600,10 @@ export function gmailTriage(headers: Array<{ name: string; value: string }>) {
   return compact({ from, subject, deliveryHash });
 }
 
+// Gmail can index a message in a different minute from its internalDate.
+// Widen only discovery. The half-open internalDate check below owns coverage.
+export const GMAIL_SEARCH_MARGIN_SECONDS = 120;
+
 async function listGmailMessagesInWindow(token: string, input: Record<string, unknown>) {
   const timestamp = (key: string) => {
     const text = requiredString(input[key], key);
@@ -627,7 +631,7 @@ async function listGmailMessagesInWindow(token: string, input: Record<string, un
   }
   const pageToken = optionalString(input.pageToken);
   const result = requiredObject(await googleJson(token, gmailUrl("users/me/messages", {
-    q: `after:${Math.floor(start / 1000) - 1} before:${Math.ceil(end / 1000) + 1}`,
+    q: `after:${Math.max(0, Math.floor(start / 1000) - GMAIL_SEARCH_MARGIN_SECONDS)} before:${Math.ceil(end / 1000) + GMAIL_SEARCH_MARGIN_SECONDS}`,
     includeSpamTrash: false, maxResults: boundedInteger(input.maxResults, 100, 1, 100),
     pageToken, fields: "messages(id),nextPageToken,resultSizeEstimate",
   })), "Gmail result");

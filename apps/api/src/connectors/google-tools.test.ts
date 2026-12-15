@@ -94,7 +94,7 @@ describe("Google connector tool policy", () => {
     const fetcher = vi.fn(async (url: string) => {
       const request = new URL(url);
       if (request.pathname.endsWith("/messages")) {
-        expect(request.searchParams.get("q")).toBe(`after:${Math.floor(start / 1000) - 1} before:${Math.ceil(end / 1000) + 1}`);
+        expect(request.searchParams.get("q")).toBe(`after:${Math.floor(start / 1000) - 120} before:${Math.ceil(end / 1000) + 120}`);
         expect(request.searchParams.get("pageToken")).toBe("prior");
         return Response.json({ messages: [...Object.keys(times), "last"].map(id => ({ id })), nextPageToken: "next" });
       }
