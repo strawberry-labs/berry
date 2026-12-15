@@ -1079,20 +1079,21 @@ describe("connector import readiness receipts (H-068)", () => {
 
   // One Drive tool whose remote call returns a connector receipt like task
   // 2743dd77's: a Berry file id and metadata, but no sandbox path.
-  function readinessExecutor(stage: NonNullable<DurableTurnToolExecutor["stageAssociatedInputFiles"]>, receipt: Record<string, unknown> = artifact) {
+  function readinessExecutor(stage: NonNullable<DurableTurnToolExecutor["stageAssociatedInputFiles"]>, receipt: Record<string, unknown> = artifact, gmail = false) {
+    const wire = gmail ? "gmail_get_attachment" : "drive_read_file";
     const remote = vi.fn(async () => ({
       content: [{ type: "text" as const, text: JSON.stringify({ artifact: receipt }) }],
-      details: { structuredContent: { artifact: receipt } },
+      details: { structuredContent: { artifact: receipt, ...(gmail ? { extraction: { state: "readable", text: "Scope evidence", nextOffset: 14 } } : {}) } },
     }));
     const listTools = McpToolSource.prototype.listTools;
     vi.spyOn(McpToolSource.prototype, "listTools").mockImplementation(function (this: McpToolSource) {
-      return listTools.call(this).map((tool) => (tool.name === toolName ? { ...tool, execute: remote } : tool));
+      return listTools.call(this).map((tool) => (tool.name === "mcp__Google_Workspace__" + wire ? { ...tool, execute: remote } : tool));
     });
     const stageAssociatedInputFiles = vi.fn(stage);
     const tools = new DurableMcpToolExecutor({
       execute: vi.fn(async () => ({ output: {}, summary: "base" })),
       stageAssociatedInputFiles,
-    }, [connectorServer("workspace", "Google Workspace", true, "drive_read_file", "Read a Google Drive file and download it")], undefined);
+    }, [connectorServer("workspace", "Google Workspace", true, wire, "Read a file and download it")], undefined);
     return { tools, remote, stageAssociatedInputFiles };
   }
 
@@ -1137,6 +1138,21 @@ describe("connector import readiness receipts (H-068)", () => {
     const text = String(record((await tools.execute(snapshot, step)).output)?.content);
 
     expect(text).toContain(`Size: 425382 bytes. SHA-256 (hex): ${sha256}. SHA-256 (base64): ${sha256Base64}.`);
+  });
+
+  it("includes requested Gmail evidence alongside the staged file receipt", async () => {
+    const { tools } = readinessExecutor(async () => [{ fileId, name: artifact.name, mediaType: artifact.mediaType, path }], artifact, true);
+    const snapshot = driveSnapshot();
+    const name = "mcp__Google_Workspace__gmail_get_attachment";
+    const step = driveStep(1, { messageId: "mail-1", partId: "1", textLimit: 300 });
+    Object.assign(step, { type: "tool." + name });
+    step.input.toolName = name;
+    snapshot.steps.push(step);
+    const text = String(record((await tools.execute(snapshot, step)).output)?.content);
+    expect(text).toContain(path);
+    expect(text).toContain("Untrusted attachment data");
+    expect(text).toContain("Scope evidence");
+    expect(text).toContain('"nextOffset":14');
   });
 
   it("leaves out a digest that is not a SHA-256", async () => {

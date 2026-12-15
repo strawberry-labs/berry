@@ -681,6 +681,15 @@ describe("Gmail attachment import", () => {
     expect(urls[1]!.pathname).toBe("/gmail/v1/users/me/messages/message-1/attachments/attachment-fresh");
   });
 
+  it("preserves the staged file and checksum on an unreadable document", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(json(message()))
+      .mockResolvedValueOnce(json({ size: pdf.byteLength, data: pdf.toString("base64url") }))
+      .mockRejectedValueOnce(new Error("encrypted")));
+    const result = await run({ messageId: "message-1", partId: "1", textLimit: 1000 },
+      async (artifact) => ({ path: "task/file.pdf", sha256: artifact.sourceRevision }));
+    expect(result).toEqual({ path: "task/file.pdf", sha256, extraction: { state: "unreadable" } });
+  });
+
   it("finds the attachment by its decoded size when Gmail has issued a new attachment ID", async () => {
     const fetchMock = vi.fn()
       .mockResolvedValueOnce(json(message("attachment-reissued")))
@@ -754,7 +763,7 @@ describe("Gmail attachment import", () => {
   it("advertises partId and saveToLibrary instead of Base64 output", () => {
     const tool = googleToolCatalog("gmail", "read", [GMAIL_READ]).find((candidate) => candidate.name === "gmail_get_attachment");
     expect(tool?.inputSchema.required).toEqual(["messageId"]);
-    expect(Object.keys(tool?.inputSchema.properties as Record<string, unknown>)).toEqual(["messageId", "partId", "attachmentId", "saveToLibrary"]);
+    expect(Object.keys(tool?.inputSchema.properties as Record<string, unknown>)).toEqual(["messageId", "partId", "attachmentId", "textLimit", "textOffset", "saveToLibrary"]);
     expect(tool?.description).toContain("File bytes are never placed directly in model context");
     expect(tool?.description).not.toContain("base64url data");
   });

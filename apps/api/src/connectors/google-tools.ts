@@ -1,3 +1,4 @@
+import { gmailAttachmentText } from "./gmail-attachment-text.ts";
 import { createHash, randomUUID } from "node:crypto";
 import type { McpCachedTool } from "@berry/local-agent";
 import type { ConnectorWorkspaceAccessMode } from "@berry/shared";
@@ -198,6 +199,8 @@ const gmailTools: ToolDefinition[] = [
     messageId: string("Message ID."),
     partId: string("Exact MIME part ID, e.g. 1, 2.1, or the empty string for a root file or text body. Preferred over attachmentId."),
     attachmentId: string("Attachment ID from the message payload. Used when partId is not supplied."),
+    textLimit: integer("Opt in to untrusted document text alongside the staged original, including Word, Excel, PDF, mail, calendar and KMZ. Check extraction.state and nextOffset.", 1, 8000),
+    textOffset: integer("UTF-16 offset from extraction.nextOffset. Defaults to 0.", 0, 4194304),
     saveToLibrary: boolean("Save the file to the Berry Library and queue searchable extraction. Defaults to false. Use true only for clear durable user intent, never only because the current task needs the file."),
   }, ["messageId"]), "read", { any: [SCOPE.gmailRead, SCOPE.gmailModify] }, getGmailAttachment),
   tool("gmail_list_labels", "List Gmail labels.", object({}), "read", { any: [SCOPE.gmailRead, SCOPE.gmailModify] }, (token) => googleJson(token, gmailUrl("users/me/labels"))),
@@ -812,7 +815,7 @@ async function getGmailAttachment(token: string, input: Record<string, unknown>,
   const sha256 = createHash("sha256").update(bytes).digest("hex");
   const mediaType = part.mimeType.split(";")[0]!.trim().toLowerCase() || "application/octet-stream";
   const internalDate = Number(message.internalDate);
-  return context.artifactImporter({
+  const staged = await context.artifactImporter({
     source: "gmail",
     sourceFileId: `${messageId}/${part.partId || "root"}`,
     sourceRevision: sha256,
@@ -831,6 +834,10 @@ async function getGmailAttachment(token: string, input: Record<string, unknown>,
     }),
     body: new ReadableStream<Uint8Array>({ start(controller) { if (bytes.byteLength) controller.enqueue(bytes); controller.close(); } }),
   });
+  const limit = optionalInteger(input.textLimit);
+  if (limit === undefined) return staged;
+  const extraction = await gmailAttachmentText(Buffer.from(bytes), part.filename, mediaType, optionalInteger(input.textOffset) ?? 0, limit, readBoundedText);
+  return { ...(record(staged) ?? { artifact: staged }), extraction };
 }
 function gmailAttachmentUrl(messageId: string, attachmentId: string): string { return gmailUrl(`users/me/messages/${encodeURIComponent(messageId)}/attachments/${encodeURIComponent(attachmentId)}`); }
 function gmailParts(payload: Record<string, unknown> | null, requireComplete = false): GmailPart[] {

@@ -1710,6 +1710,7 @@ function googleToolText(name: string, result: unknown): string {
     if (artifact && typeof artifact === "object" && !Array.isArray(artifact)) {
       const item = artifact as Record<string, unknown>;
       return JSON.stringify({
+        extraction: name === "gmail_get_attachment" ? (result as Record<string, unknown>).extraction : undefined,
         artifact: {
           fileId: item.fileId,
           name: item.name,
