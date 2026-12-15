@@ -65,6 +65,9 @@ berry_impact_add_file() {
     apps/api/*)
       berry_mark_service api
       ;;
+    packages/db/src/task-schedule.test.ts)
+      # Scheduler tests have no runtime, migration or database role changes.
+      ;;
     packages/db/src/scheduled-tasks.ts)
       # Scheduler queries use the existing tables and service roles.
       berry_mark_service api

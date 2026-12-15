@@ -24,6 +24,7 @@ assert_not_contains() {
   esac
 }
 
+berry_impact_add_file "packages/db/src/task-schedule.test.ts"
 berry_impact_add_file "packages/db/src/scheduled-tasks.ts"
 berry_impact_add_file "packages/shared/src/durable-context.ts"
 assert_contains "$berry_image_services" api "scheduler services"
