@@ -417,6 +417,16 @@ export class DurableMcpToolExecutor implements DurableTurnToolExecutor {
     };
     const tracker = mailScan && server.id === mailScan.connectorId
       && rule?.startTool === `mcp__${sanitizeName(server.name)}__work_winning_bid_tracker_start_scan`;
+    if (tracker && mailScan?.through && toolName === rule?.startTool && typeof args.windowEnd === "string"
+      && Date.parse(args.windowEnd) > Date.parse(mailScan.through)) {
+      return {
+        output: {
+          tool: toolName, mailWindowNotStarted: true,
+          content: "No scan was started. This run ends at " + mailScan.through + ". Never advance that cutoff. If the confirmed checkpoint covers it, finish pending queue work and report. Otherwise read the checkpoint and use the remaining window only.",
+        },
+        summary: "Window exceeds the fixed mail cutoff",
+      };
+    }
     const deliveryKey = tracker && gmailReader && toolName.endsWith("__work_winning_bid_tracker_register_intake")
         && args.sourceMode === "metadata_only"
       ? gmailDeliveryKey(snapshot, gmailReader, mailScan.groupId, args.source)
@@ -432,9 +442,12 @@ export class DurableMcpToolExecutor implements DurableTurnToolExecutor {
       : managed || usesNativeGoogleOAuth(server, snapshot.userId)
         ? await this.#runManagedMcp(snapshot, server, executeTool, managed ? undefined : toolName, step.retryClass === "read_only")
         : await executeTool());
+    const fixed = tracker && mailScan?.through
+      ? fixedMailScanResult(record(rawResult.details)?.structuredContent, toolName, mailScan.through)
+      : undefined;
     const compact = gmailReader === toolName && mailScan?.handledCopies?.length
       ? omitHandledGmailCopies(record(rawResult.details)?.structuredContent, snapshot.tenantId, mailScan.groupId, mailScan.handledCopies)
-      : undefined;
+      : fixed;
     const result = compact ? {
       ...rawResult,
       content: [{ type: "text" as const, text: JSON.stringify(compact, (key, value) => key === "deliveryHash" ? undefined : value) }],
@@ -1104,6 +1117,37 @@ function mcpToolNamesInContent(content: unknown): string[] {
 
 function deferredMcpToolError(toolName: string): string {
   return `MCP tool ${toolName} has not been found in this conversation yet. Call tool_search for it to get its input schema, then run it with use_tool.`;
+}
+
+// A connector may suggest a fresh "now" after every receipt. Keep its actual
+// checkpoint, lease and work items unchanged and project only the next plan.
+export function fixedMailScanResult(value: unknown, toolName: string, through: string) {
+  const envelope = record(value);
+  const result = record(envelope?.result);
+  const cutoff = Date.parse(through);
+  if (!envelope || !result || !Number.isFinite(cutoff)) return;
+  if (toolName.endsWith("__work_winning_bid_tracker_claim_intakes")) {
+    const due = record(result.scanDue);
+    if (typeof due?.completedThrough !== "string" || !(Date.parse(due.completedThrough) >= cutoff)) return;
+    const { scanDue: _obsolete, ...remaining } = result;
+    return { ...envelope, result: remaining };
+  }
+  const completion = toolName.endsWith("__work_winning_bid_tracker_complete_scan");
+  if (!completion && !toolName.endsWith("__work_winning_bid_tracker_get_checkpoint")) return;
+  const checkpoint = completion ? record(result.checkpoint) : result;
+  const plan = record(checkpoint?.scanPlan);
+  if (!checkpoint || !plan || !["busy", "ready", "caught_up"].includes(String(plan.status))) return;
+  const saved = checkpoint.completedThrough;
+  const start = saved === null ? cutoff - 3_600_000 : typeof saved === "string" ? Date.parse(saved) : NaN;
+  if (!Number.isFinite(start)) return;
+  const status = plan.status === "busy" ? "busy" : start >= cutoff ? "caught_up" : "ready";
+  const scanPlan = {
+    ...plan, status, through, fixedCutoff: true,
+    windowStart: status === "ready" ? new Date(start).toISOString() : null,
+    windowEnd: status === "ready" ? new Date(Math.min(start + 1_800_000, cutoff)).toISOString() : null,
+  };
+  const updated = { ...checkpoint, scanPlan };
+  return { ...envelope, result: completion ? { ...result, checkpoint: updated } : updated };
 }
 
 // Compact only a native Gmail page that reconfirms the same local ID,

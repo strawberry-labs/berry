@@ -13,12 +13,31 @@ import {
   DurableMcpToolExecutor,
   durableMcpToolPolicy,
   gmailDeliveryKey,
+  fixedMailScanResult,
   omitHandledGmailCopies,
   exactConnectorTools,
   sanitizeMcpJournalValue,
 } from "./mcp-tools.js";
 
 describe("durable MCP tool exposure", () => {
+  it("pins every scheduled plan, including stale completion responses and a one-hour first window", () => {
+    const through = "2026-12-15T05:00:00.000Z";
+    const tool = "mcp__Connect__work_winning_bid_tracker_";
+    const checkpoint = { version: 4, completedThrough: null, scanPlan: {status: "ready", through: "2026-12-15T05:12:00Z"} };
+    const first = fixedMailScanResult({result:checkpoint},tool+"get_checkpoint",through);
+    expect(first).toMatchObject({result:{version:4, completedThrough:null, scanPlan:{through,fixedCutoff:true, windowStart:"2026-12-15T04:00:00.000Z",windowEnd:"2026-12-15T04:30:00.000Z"}}});
+    const end = {...checkpoint,completedThrough:through};
+    expect(fixedMailScanResult({result:{id:"receipt",checkpoint:end}},tool+"complete_scan",through)).toMatchObject({
+      result:{id:"receipt",checkpoint:{completedThrough:through,scanPlan:{through,status:"caught_up",windowStart:null,windowEnd:null}}}
+    });
+    expect(fixedMailScanResult({result:{items:["pending"],scanDue:{completedThrough:through}}},tool+"claim_intakes",through))
+      .toEqual({result:{items:["pending"]}});
+    expect(fixedMailScanResult({result:{...checkpoint,scanPlan:{status:"busy"}}},tool+"get_checkpoint",through))
+      .toMatchObject({result:{scanPlan:{through,status:"busy",windowStart:null}}});
+    expect(fixedMailScanResult({result:checkpoint},"unrelated",through)).toBeUndefined();
+    expect(checkpoint.scanPlan.through).not.toBe(through);
+  });
+
   it("removes only a confirmed local copy and preserves coverage, unverified messages and pagination", () => {
     const row = { id: "local", receivedAt: "2026-12-15T05:00:00Z", deliveryHash: "a".repeat(64), subject: "Invitation" };
     const key = localGmailCopyKey(scopedGmailDeliveryKey("tenant", "group", row.deliveryHash), row.id, Date.parse(row.receivedAt));

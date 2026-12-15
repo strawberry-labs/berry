@@ -3831,6 +3831,12 @@ describe("durable turn runner", () => {
     await expect(shortRunner.execute({ tenantId, runId, reason: "continue" })).resolves.toMatchObject({ state: "calling_model" });
     const complete = snapshot("finalizing", [receipts[0]!, receipts[1]!, receipts[2]!, saved(finishTool, 3, { id: "A", through: target })]);
     complete.runtimeRequest.completionRule = rule;
+    const skipped = { ...saved(startTool, 4, {}), output: {mailWindowNotStarted:true} };
+    const pinned = snapshot("finalizing", [receipts[0]!, receipts[1]!, receipts[2]!, saved(finishTool, 3, {id:"A", through:partial}),skipped]);
+    pinned.runtimeRequest.completionRule = {...rule, coverage: {...rule.coverage,
+      mailScan: { connectorId:"connect",groupId:"7ad3c7d2-71fb-4597-a683-e1e799a1a557", through:partial }}};
+    await expect(new DurableTurnRunner(new FakeTurnRepository(pinned), unusedModel(), {execute:vi.fn()})
+      .execute({tenantId,runId,reason:"continue"})).resolves.toMatchObject({state:"completed"});
     await expect(new DurableTurnRunner(new FakeTurnRepository(complete), unusedModel(), { execute: vi.fn() })
       .execute({ tenantId, runId, reason: "continue" })).resolves.toMatchObject({ state: "completed" });
   });

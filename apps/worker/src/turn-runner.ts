@@ -5772,6 +5772,8 @@ function unconfirmedToolOperation(snapshot: DurableTurnSnapshot): { sequence: nu
       if (name === rule.startTool) unverifiedStart ??= step.sequence;
       continue;
     }
+    // A window rejected locally before dispatch cannot leave an open lease.
+    if (name === rule.startTool && rule.coverage?.mailScan && output?.mailWindowNotStarted === true) continue;
     let result = record(record(record(output?.details)?.structuredContent)?.result);
     if (!result && typeof output?.content === "string") {
       try { result = record(JSON.parse(output.content)); } catch { /* A text reply cannot confirm an object ID. */ }
@@ -5779,7 +5781,7 @@ function unconfirmedToolOperation(snapshot: DurableTurnSnapshot): { sequence: nu
     if (rule.coverage && (name === rule.coverage.checkpointTool || name === rule.finishTool)) {
       const checkpoint = name === rule.coverage.checkpointTool;
       if (checkpoint && target === undefined && atPath(result, rule.coverage.readyPath) === rule.coverage.readyValue) {
-        target = timestamp(atPath(result, rule.coverage.targetPath));
+        target = timestamp(rule.coverage.mailScan?.through) ?? timestamp(atPath(result, rule.coverage.targetPath));
         coverageSequence = step.sequence;
       }
       const until = timestamp(atPath(result, checkpoint ? rule.coverage.checkpointPath : rule.coverage.finishedPath));
