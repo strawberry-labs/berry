@@ -5892,6 +5892,44 @@ describe("durable turn runner", () => {
     expect(finalAnswerRequested(repository)).toBe(false);
   });
 
+  it.each([true, false])("only a mailbox scan with a staged attachment can move past repeated local commands (staged %s)", async (staged) => {
+    const gmail = (sequence: number, name: string): DurableTurnStep => ({
+      ...toolStep("pending", "read_only", false), sequence, type: "tool." + name,
+      input: { toolName: name, toolCallId: randomUUID(), arguments: { messageId: randomUUID() } },
+    });
+    const local = (n: number) => runCommandStep("pending", n, "printf same");
+    const first = gmail(1, staged ? "mcp__Gmail__gmail_get_attachment" : "mcp__Gmail__gmail_read_message");
+    const current = snapshot("executing_tool", [admittedStep(), first]);
+    current.runtimeRequest.completionRule = {
+      startTool: "mcp__Connect__start_scan", finishTool: "mcp__Connect__complete_scan", idField: "id",
+      coverage: { checkpointTool: "mcp__Connect__get_checkpoint", targetPath: ["scanPlan", "through"],
+        checkpointPath: ["completedThrough"], finishedPath: ["checkpoint", "completedThrough"],
+        readyPath: ["scanPlan", "status"], readyValue: "ready",
+        mailScan: { connectorId: "connect", groupId: randomUUID(), through: "2026-12-15T05:00:00Z" } },
+    };
+    const repo = new FakeTurnRepository(current);
+    const execute = vi.fn(async (_snapshot: DurableTurnSnapshot, step: DurableTurnStep) => ({
+      output: step.type === "tool.bash" ? { command: "printf same", exitCode: 0, output: "same" } : { staged: true },
+      summary: "Read result",
+    }));
+    const runner = new DurableTurnRunner(repo, unusedModel(), { execute });
+    const advance = () => runner.execute({ tenantId, runId, reason: "continue" });
+    await advance();
+    for (const sequence of [3, 5, 7, 9]) {
+      queueToolForExecution(repo, local(sequence));
+      await advance();
+    }
+    expect(execute).toHaveBeenCalledTimes(3);
+    expect(finalAnswerRequested(repo)).toBe(!staged);
+    if (!staged) return;
+    expect(repo.current.steps.find(s => s.sequence === 9)?.error).toBe("duplicate_tool_call_suppressed");
+    expect(JSON.stringify(repo.mutations.at(-1)?.toolResultMessage?.output)).toContain("defer only this email");
+    queueToolForExecution(repo, gmail(11, "mcp__Gmail__gmail_read_message"));
+    await advance();
+    expect(repo.current.steps.find(s => s.sequence === 11)?.state).toBe("completed");
+    expect(execute).toHaveBeenCalledTimes(4);
+  });
+
   describe("asynchronous job polling (task 917)", () => {
     const poll = (sequence: number): DurableTurnStep => ({
       ...toolStep("pending", "read_only", false),

@@ -6371,6 +6371,7 @@ interface ToolRepeatAssessment {
   consecutiveSameResultCount: number;
   priorSuppressionCount: number;
   savedReadId?: string;
+  mailboxAttachment?: boolean;
   decision: "allow" | "allow_with_warning" | "suppress" | "terminate";
 }
 
@@ -6461,6 +6462,9 @@ function resultFingerprintForToolResult(snapshot: DurableTurnSnapshot, step: Dur
 }
 
 function repeatedReadGuidance(assessment: ToolRepeatAssessment): string {
+  if (assessment.mailboxAttachment) {
+    return "Stop repeating this file command. Use the verified result you already have. If the attachment still cannot be reviewed safely, defer only this email through the intake tool under your active claim. Continue with the next eligible email.";
+  }
   return [
     ...(assessment.savedReadId ? [`Read the saved result with read_tool_result and result_id=${assessment.savedReadId}.`] : []),
     "Use the existing result for this item. If it is incomplete, request the next offset, cursor or missing field. Then continue the remaining work.",
@@ -6523,8 +6527,16 @@ function assessRepeatedToolCall(
   // next email. The no-progress budget still bounds a run that keeps repeating.
   const gmailItemRead = observationalRead
     && /__gmail_(?:read_message|read_thread|get_message|get_thread|get_attachment|get_messages_metadata)$/.test(toolNameForStep(step));
+  // A scheduled scanner may inspect staged Gmail files with local tools.
+  // Keep identical commands suppressed while allowing the claim to be settled.
+  const mailboxAttachment = policy === "compare_result" && consecutiveSameResultCount >= 2
+    && snapshot.runtimeRequest.completionRule != null
+    && ToolCompletionRuleSchema.safeParse(snapshot.runtimeRequest.completionRule).data?.coverage?.mailScan !== undefined
+    && ["bash", "read", "grep", "find", "ls", "inspect_images"].includes(toolNameForStep(step))
+    && snapshot.steps.some((prior) => prior.sequence < step.sequence && prior.state === "completed"
+      && !prior.error && isMcpToolStep(prior) && toolNameForStep(prior).endsWith("__gmail_get_attachment"));
   const decision = lastSuppression
-    ? independentProgress || gmailItemRead ? "suppress" : "terminate"
+    ? independentProgress || gmailItemRead || mailboxAttachment ? "suppress" : "terminate"
     : policy === "block_after_success" && completed.length > 0
       ? "suppress"
       : polling
@@ -6540,6 +6552,7 @@ function assessRepeatedToolCall(
     priorCompletedCount: completed.length,
     consecutiveSameResultCount,
     priorSuppressionCount: suppressions.length,
+    ...(mailboxAttachment ? { mailboxAttachment: true } : {}),
     ...(typeof savedReadId === "string" && /^[a-f0-9]{64}$/.test(savedReadId) ? { savedReadId } : {}),
     decision,
   };
