@@ -384,7 +384,7 @@ export const OrgMembershipSchema = z.object({
   departmentIds: z.array(z.string()).default([]),
   primaryDepartmentId: z.string().nullable().optional(),
   externalId: z.string().nullable().default(null),
-  source: z.enum(["manual", "sso", "scim"]).default("manual"),
+  source: z.enum(["manual", "sso", "scim", "setup"]).default("manual"),
   joinedAt: ISODateSchema,
   updatedAt: ISODateSchema,
 });

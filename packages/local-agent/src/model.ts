@@ -6,6 +6,7 @@ import {
   OpenAIResponsesClient,
   RouterClientError,
   BERRY_ROUTER_METADATA_KEY,
+  rejectsTemperature,
   type ChatCompletionOptions,
   type ChatCompletionChunk,
   type ChatCompletionResult,
@@ -924,7 +925,7 @@ export class OpenAIResponsesAdapter {
       if (promptCache.retention === "long") body.prompt_cache_retention = "24h";
       const tools = contextToResponsesTools(context);
       if (tools) body.tools = tools;
-      if (options?.temperature !== undefined) body.temperature = options.temperature;
+      if (options?.temperature !== undefined && !rejectsTemperature(model.id)) body.temperature = options.temperature;
       if (options?.maxTokens !== undefined) body.max_output_tokens = options.maxTokens;
       if (options?.reasoning && model.reasoning) body.reasoning = { effort: reasoningEffort(options.reasoning) };
 
@@ -1258,7 +1259,7 @@ export class AnthropicMessagesAdapter {
       }
       const tools = contextToAnthropicTools(context, cacheControl);
       if (tools) body.tools = tools;
-      if (options?.temperature !== undefined) body.temperature = options.temperature;
+      if (options?.temperature !== undefined && !rejectsTemperature(model.id)) body.temperature = options.temperature;
       if (options?.reasoning && model.reasoning) {
         // Budget must stay under max_tokens or the request is rejected.
         const budget = Math.min(anthropicThinkingBudget(options.reasoning), Math.max(1024, maxTokens - 1024));

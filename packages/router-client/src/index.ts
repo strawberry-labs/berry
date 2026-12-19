@@ -868,7 +868,7 @@ export class OpenAIChatCompletionsClient {
     const body: Record<string, unknown> = {
       model,
       messages: options.messages.map(serializeMessage),
-      ...(!usesKimiThinking && options.temperature !== undefined
+      ...(!usesKimiThinking && !rejectsTemperature(model) && options.temperature !== undefined
         ? { temperature: options.temperature }
         : {}),
       max_tokens: options.maxTokens,
@@ -1375,6 +1375,12 @@ function usesOpenRouterReasoningShape(provider: ProviderTransportInfo): boolean 
 function usesKimiThinkingShape(model: string): boolean {
   const modelName = model.trim().toLowerCase().split("/").at(-1) ?? "";
   return modelName === "kimi-k2.6" || modelName.startsWith("kimi-k2.6-");
+}
+
+// Claude 5.5 models answer HTTP 400 when a request carries temperature.
+export function rejectsTemperature(model: string): boolean {
+  const modelName = model.trim().toLowerCase().split("/").at(-1) ?? "";
+  return /^claude-(?:haiku|sonnet|opus)-5-5(?:-|$)/.test(modelName);
 }
 
 function normalizeUsage(usage: OpenAIUsage | undefined): ChatCompletionUsage | undefined {

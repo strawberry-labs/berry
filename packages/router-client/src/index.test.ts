@@ -969,6 +969,40 @@ describe("router client", () => {
     expect(text.join("")).toBe("answer");
   });
 
+  async function claudeRequestBody(model: string): Promise<Record<string, unknown>> {
+    let requestBody: Record<string, unknown> = {};
+    const baseUrl = await withServer((request, response) => {
+      let raw = "";
+      request.on("data", (chunk) => {
+        raw += String(chunk);
+      });
+      request.on("end", () => {
+        requestBody = JSON.parse(raw) as Record<string, unknown>;
+        response.setHeader("Content-Type", "text/event-stream");
+        response.write(`data: {"id":"1","model":"${model}","choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n`);
+        response.end("data: [DONE]\n\n");
+      });
+    });
+    const client = new OpenAIChatCompletionsClient({
+      provider: { baseUrl, defaultModel: "claude-haiku-4-5", kind: "openai", name: "Anthropic" },
+      apiKey: "key",
+    });
+    for await (const _chunk of client.stream({ model, temperature: 0, messages: [{ role: "user", content: "hi" }] })) {
+      // drain the stream
+    }
+    return requestBody;
+  }
+
+  it("omits temperature for Claude 5.5 models", async () => {
+    for (const model of ["claude-haiku-5-5", "claude-sonnet-5-5", "anthropic/claude-opus-5-5"]) {
+      expect(await claudeRequestBody(model)).not.toHaveProperty("temperature");
+    }
+  });
+
+  it("keeps temperature for earlier Claude models", async () => {
+    expect((await claudeRequestBody("claude-haiku-4-5")).temperature).toBe(0);
+  });
+
   it("normalizes MiniMax M3 think tags split across streaming chunks", async () => {
     const baseUrl = await withServer((_request, response) => {
       response.setHeader("Content-Type", "text/event-stream");
