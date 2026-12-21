@@ -682,6 +682,54 @@ describe("ConnectorsService internal Google session lifetime", () => {
     return `Bearer ${server!.credential}`;
   }
 
+  it("binds Gmail attachment reads to the signed task and session, ignoring caller-supplied scope", async () => {
+    const fileId = "00000000-0000-7000-8000-000000000303";
+    const row = googleRow({ connector_key: "gmail", id: "connector_gmail", max_access_level: "full", name: "Gmail" });
+    const scopes = ["https://www.googleapis.com/auth/gmail.modify"];
+    const envelope = await sealConnectorSecret(
+      JSON.stringify({ accessToken: "test", expiresAt: new Date(Date.now() + 3600000).toISOString(), scope: scopes }),
+      ENCRYPTION_KEY, `${TENANT_ID}:connector:connector_gmail:user:${USER_ID}:credential`,
+    );
+    const executor: SqlExecutor = {
+      execute: vi.fn(),
+      query: async <T>(sql: string) => {
+        if (sql.includes("organization_connectors")) return [row] as T[];
+        if (sql.includes("connector_connections")) return [{
+          id: "test", connector_id: "connector_gmail", user_id: USER_ID, access_level: "full",
+          credential_envelope: envelope, account_email: "test@example.com", granted_scopes: scopes, status: "connected",
+        }] as T[];
+        return [];
+      },
+    };
+    const database = { withTenant: async <T>(_tenantId: string, callback: (db: SqlExecutor) => Promise<T>) => callback(executor) };
+    const service = new ConnectorsService(database as never, { NODE_ENV: "development", BERRY_CONNECTOR_ENCRYPTION_KEY: ENCRYPTION_KEY });
+    const readAttachment = vi.fn(async () => ({ name: "test.pdf", mediaType: "application/pdf", bytes: Buffer.from("%PDF-1.7\n%%EOF") }));
+    const request = {
+      jsonrpc: "2.0", id: 1, method: "tools/call",
+      params: { name: "gmail_create_draft", arguments: {
+        to: ["test@example.com"], body: "Review", subject: "Test", taskId: "spoof", sessionId: "spoof",
+        attachments: [{ filename: "test.pdf", fileId }],
+      } },
+    };
+    const post = vi.fn(async () => Response.json({ id: "test-draft" }));
+    vi.stubGlobal("fetch", post);
+    try {
+      const bound = await mint(service, { taskId: TASK_ID, sessionId: SESSION_ID });
+      const draft = await service.handleGoogleMcp(bound, "gmail", request, { readAttachment });
+      expect(draft.body).toMatchObject({ result: { isError: false, structuredContent: { id: "test-draft" } } });
+      expect(readAttachment).toHaveBeenCalledWith({
+        tenantId: TENANT_ID, userId: USER_ID, taskId: TASK_ID, sessionId: SESSION_ID,
+      }, fileId, 20 * 1024 * 1024);
+      const unbound = await mint(service, {});
+      const denied = await service.handleGoogleMcp(unbound, "gmail", request, { readAttachment });
+      expect(denied.body).toMatchObject({ result: { isError: true } });
+      expect(readAttachment).toHaveBeenCalledTimes(1);
+      expect(post).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it.each([
     ["past its 20-minute lease during a 35-minute wait", 35 * 60_000],
     ["past its lease after 23 hours of an active run", 23 * 60 * 60_000],

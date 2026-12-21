@@ -25,6 +25,77 @@ const CALENDAR_EVENT = {
   sendUpdates: "all",
 };
 
+describe("Gmail outgoing attachments", () => {
+  const fileId = "00000000-0000-7000-8000-000000000123";
+  const filename = "test.pdf";
+  const pdf = Buffer.concat([Buffer.from("%PDF-1.7\n"), Buffer.from(Array.from({ length: 256 }, (_, i) => i)), Buffer.from("\n%%EOF")]);
+  const message = { to: ["test@example.com"], subject: "Document", body: "Review" };
+  const readAttachment = vi.fn(async () => ({ name: filename, bytes: pdf, mediaType: "application/pdf" }));
+  const request = vi.fn(async (_url: unknown, _options: RequestInit) => Response.json({ id: "draft" }));
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.clearAllMocks();
+  });
+
+  it.each([
+    ["gmail_create_draft", "POST", "/drafts"],
+    ["gmail_update_draft", "PUT", "/drafts/draft"],
+    ["gmail_send_message", "POST", "/messages/send"],
+    ["gmail_reply_to_thread", "POST", "/messages/send"],
+  ])("builds %s from the exact verified bytes, preserving the approval requirement", async (name, method, route) => {
+    vi.stubGlobal("fetch", request);
+    const tool = googleToolCatalog("gmail", "full", [GMAIL_MODIFY]).find((item) => item.name === name);
+    expect(tool?.inputSchema.properties).toMatchObject({
+      attachments: { items: { properties: { fileId: { type: "string" } }, required: ["filename"] } },
+    });
+    expect(googleToolsRequiringApproval("gmail", "full", [GMAIL_MODIFY])).toContain(name);
+    await executeGoogleTool("gmail", "full", name!, "token", {
+      ...message, draftId: "draft", threadId: "thread", references: "<original>", inReplyTo: "<original>",
+      attachments: [{ filename, fileId }, { filename: "note.txt", dataBase64: "SGVsbG8=", mimeType: "text/plain" }],
+    }, null, [GMAIL_MODIFY], { readAttachment });
+    expect(readAttachment).toHaveBeenCalledWith(fileId, 20 * 1024 * 1024);
+    expect(request).toHaveBeenCalledTimes(1);
+    const [url, init] = request.mock.calls[0]!;
+    expect(String(url).endsWith(route!)).toBe(true);
+    expect(init.method).toBe(method);
+    const payload = JSON.parse(String(init.body));
+    const mime = Buffer.from((payload.message ?? payload).raw, "base64url").toString();
+    const boundary = mime.match(/boundary="([^"]+)"/)![1];
+    expect(mime).toContain(`boundary="${boundary}"\r\n\r\n--${boundary}\r\n`);
+    expect(mime).toContain('Content-Disposition: attachment; filename="test.pdf"');
+    const files = mime.split(`--${boundary}`).slice(2, -1).map((part) => Buffer.from(part.split("\r\n\r\n")[1]!, "base64"));
+    expect(files).toEqual([pdf, Buffer.from("Hello")]);
+    expect(mime).not.toContain(fileId);
+  });
+
+  it.each([
+    { dataBase64: `/home/user/workspace/inputs/${fileId}/test.pdf` },
+    { dataBase64: { fileId } },
+    { dataBase64: "SGVsbG8=" },
+    { dataBase64: "AA===" },
+    { fileId: "google-id" },
+    { fileId, dataBase64: "SGVsbG8=" },
+    { path: "/home/user/workspace/test.pdf" },
+    { fileId, filename: "other.pdf" },
+  ])("rejects bad or ambiguous attachment input before dispatch %#", async (attachment) => {
+    vi.stubGlobal("fetch", request);
+    await expect(executeGoogleTool("gmail", "full", "gmail_update_draft", "token", {
+      ...message, draftId: "draft", attachments: [{ filename, ...attachment }],
+    }, null, [GMAIL_MODIFY], { readAttachment })).rejects.toThrow();
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it("does not send a partial message if a later file is unavailable or no scoped reader was supplied", async () => {
+    vi.stubGlobal("fetch", request);
+    const input = { ...message, attachments: [{ filename: "a.txt", dataBase64: "YQ==" }, { fileId, filename }] };
+    const run = (context = {}) => executeGoogleTool("gmail", "full", "gmail_create_draft", "token", input, null, [GMAIL_MODIFY], context);
+    await expect(run()).rejects.toThrow("task session");
+    await expect(run({ readAttachment: async () => { throw new Error("unavailable"); } })).rejects.toThrow("unavailable");
+    expect(request).not.toHaveBeenCalled();
+  });
+});
+
 describe("Google connector tool policy", () => {
   afterEach(() => {
     vi.restoreAllMocks();

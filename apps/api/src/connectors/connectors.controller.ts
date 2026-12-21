@@ -210,6 +210,7 @@ export class ConnectorsController {
   @Post("mcp/:connectorKey")
   async googleMcp(@Headers("authorization") authorization: string | undefined, @Param("connectorKey") connectorKey: string, @Body() body: unknown, @Res() response: ServerResponse) {
     const result = await this.connectors.handleGoogleMcp(authorization, connectorKey, body, {
+      readAttachment: (scope, fileId, maxBytes) => this.files.readTaskAttachment(scope, fileId, maxBytes),
       importArtifact: (context, artifact) => this.files.importConnectorArtifact(
         context.tenantId,
         context.userId,

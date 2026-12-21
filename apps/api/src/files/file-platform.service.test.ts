@@ -17,6 +17,56 @@ const WORKSPACE_ID = "00000000-0000-7000-8000-000000000203";
 const SESSION_ID = "00000000-0000-7000-8000-000000000206";
 const PNG_BYTES = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]);
 
+describe("FilePlatformService.readTaskAttachment", () => {
+  const scope = { tenantId: TENANT_ID, userId: USER_ID, taskId: TASK_ID, sessionId: SESSION_ID };
+  const fileId = "00000000-0000-7000-8000-000000000204";
+  const original = Buffer.from("%PDF-1.7\nexample");
+  function setup(bytes = original, linked = true, verified = true) {
+    const send = vi.fn(async () => ({ Body: (async function* () { yield bytes; })() }));
+    const executor: SqlExecutor = {
+      execute: vi.fn(),
+      query: async <T>(sql: string, params: readonly unknown[] = []) => {
+        if (sql.includes("SELECT a.id FROM file_associations")) {
+          expect(params).toEqual([TENANT_ID, fileId, TASK_ID, SESSION_ID, USER_ID]);
+          expect(sql).toContain("a.session_id = $4::uuid");
+          expect(sql).toContain("s.deleted_at IS NULL");
+          return (linked ? [{ id: "link" }] : []) as T[];
+        }
+        expect(sql).toContain("f.deleted_at IS NULL");
+        expect(params).toEqual([TENANT_ID, USER_ID, fileId]);
+        return [{
+          id: fileId, blob_id: "blob", status: "available", display_name: "test.pdf", media_type: "application/pdf",
+          resolved_bucket: "files", resolved_object_key: "object", resolved_object_version_id: "v1",
+          resolved_verification_status: verified ? "verified" : "verifying",
+          resolved_size_bytes: original.length, resolved_sha256: createHash("sha256").update(original).digest("hex"),
+        }] as T[];
+      },
+    };
+    const db = { withTenant: (_tenant: string, action: (db: SqlExecutor) => Promise<unknown>) => action(executor) };
+    const service = new FilePlatformService(db as never, { client: { send } } as never);
+    return { send, read: (limit = 1024) => service.readTaskAttachment(scope, fileId, limit) };
+  }
+
+  it("reads the associated verified object at its recorded version", async () => {
+    const { send, read } = setup();
+    expect(await read()).toEqual({ name: "test.pdf", mediaType: "application/pdf", bytes: new Uint8Array(original) });
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({ input: { Bucket: "files", Key: "object", VersionId: "v1" } }));
+  });
+
+  it("rejects unrelated, unverified and oversized files without a storage read", async () => {
+    for (const { send, read } of [setup(original, false), setup(original, true, false), setup()]) {
+      await expect(read(5)).rejects.toThrow();
+      expect(send).not.toHaveBeenCalled();
+    }
+  });
+
+  it("checks the actual length and checksum even after verification", async () => {
+    await expect(setup(Buffer.alloc(original.length)).read()).rejects.toThrow("differ");
+    await expect(setup(original.subarray(0, 3)).read()).rejects.toThrow("differ");
+    await expect(setup(Buffer.alloc(original.length + 1)).read()).rejects.toThrow("exceeds");
+  });
+});
+
 describe("FilePlatformService.list", () => {
   it("keeps searches tenant- and membership-scoped while treating wildcard input literally", async () => {
     const execute = vi.fn(async () => undefined);

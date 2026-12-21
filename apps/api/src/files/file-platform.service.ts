@@ -239,6 +239,49 @@ export class FilePlatformService {
     });
   }
 
+  /** Only the signed connector session supplies the scope. Never accept paths or object keys from tool arguments. */
+  async readTaskAttachment(
+    scope: { tenantId: string; userId: string; taskId: string; sessionId: string },
+    fileId: string,
+    maxBytes: number,
+  ) {
+    const { tenantId, userId, taskId, sessionId } = scope;
+    const config = this.requireConfig();
+    const file = await this.database.withTenant(tenantId, async (executor) => {
+      const [link] = await executor.query<{ id: string }>(`
+        SELECT a.id FROM file_associations a
+        JOIN tasks t ON t.tenant_id = a.tenant_id AND t.id = a.task_id
+        JOIN sessions s ON s.tenant_id = a.tenant_id AND s.task_id = t.id AND s.id = a.session_id
+        WHERE a.tenant_id = $1::uuid AND a.file_id = $2::uuid
+          AND a.task_id = $3::uuid AND a.session_id = $4::uuid
+          AND t.deleted_at IS NULL AND s.deleted_at IS NULL
+          AND (t.user_id = $5::uuid OR t.user_id IS NULL)
+          AND (s.user_id = $5::uuid OR s.user_id IS NULL)
+        LIMIT 1
+      `, [tenantId, fileId, taskId, sessionId, userId]);
+      if (!link) throw new NotFoundException("Attachment is unavailable in this task session");
+      return this.requireAccessibleFile(executor, tenantId, userId, fileId);
+    });
+    if (file.status !== "available" && file.status !== "processing") throw new NotFoundException("Attachment is unavailable");
+    requireVerifiedStorage(file, "Wait for Berry to verify the attachment before retrying");
+    if (!file.sha256) throw new BadRequestException("Attachment has no verified checksum");
+    const size = Number(file.size_bytes);
+    if (!Number.isSafeInteger(size) || size <= 0 || size > maxBytes) {
+      throw new BadRequestException(`Attachment must contain between 1 and ${maxBytes} bytes`);
+    }
+    const object = await config.client.send(new GetObjectCommand({
+      Bucket: file.bucket,
+      Key: file.object_key,
+      ...(file.object_version_id ? { VersionId: file.object_version_id } : {}),
+    }));
+    if (!object.Body) throw new NotFoundException("Attachment is unavailable");
+    const bytes = await readBodyBounded(object.Body as AsyncIterable<Uint8Array>, size);
+    if (bytes.length !== size || createHash("sha256").update(bytes).digest("hex") !== file.sha256) {
+      throw new BadRequestException("Attachment contents differ from the verified file");
+    }
+    return { name: file.display_name, mediaType: file.detected_media_type ?? file.media_type, bytes };
+  }
+
   async downloadContentToFile(
     tenantId: string,
     userId: string,

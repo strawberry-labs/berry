@@ -1,3 +1,4 @@
+import { normalizeMediaType } from "../files/file-response-security.ts";
 import { gmailAttachmentText } from "./gmail-attachment-text.ts";
 import { createHash, randomUUID } from "node:crypto";
 import type { McpCachedTool } from "@berry/local-agent";
@@ -31,6 +32,10 @@ const GOOGLE_ERROR_BODY_LIMIT_BYTES = 1024 * 1024;
 // response carries it as base64url: four characters for every three bytes.
 export const GMAIL_ATTACHMENT_LIMIT_BYTES = 50 * 1024 * 1024;
 const GMAIL_ATTACHMENT_RESPONSE_LIMIT_BYTES = Math.ceil(GMAIL_ATTACHMENT_LIMIT_BYTES / 3) * 4 + 64 * 1024;
+const GMAIL_FILE_BYTES = 20 * 1024 * 1024;
+const GMAIL_TOTAL_FILE_BYTES = 25 * 1024 * 1024;
+const BERRY_FILE_ID = "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$";
+
 const GMAIL_ATTACHMENT_TIMEOUT_MS = 5 * 60 * 1000;
 
 type ScopeRequirement = { all?: string[]; any?: string[] };
@@ -49,7 +54,12 @@ export type ConnectorArtifactImport = {
   body: ReadableStream<Uint8Array>;
 };
 export type ConnectorArtifactImporter = (input: ConnectorArtifactImport) => Promise<unknown>;
-type ToolContext = { accountEmail: string | null; artifactImporter?: ConnectorArtifactImporter };
+export type ConnectorAttachmentReader = (fileId: string, maxBytes: number) => Promise<{ name: string; mediaType: string; bytes: Uint8Array }>;
+type ToolContext = {
+  accountEmail: string | null;
+  artifactImporter?: ConnectorArtifactImporter;
+  readAttachment?: ConnectorAttachmentReader;
+};
 type ToolDefinition = McpCachedTool & {
   access: GoogleAccessLevel;
   approvalRequired: boolean;
@@ -206,11 +216,11 @@ const gmailTools: ToolDefinition[] = [
   tool("gmail_list_labels", "List Gmail labels.", object({}), "read", { any: [SCOPE.gmailRead, SCOPE.gmailModify] }, (token) => googleJson(token, gmailUrl("users/me/labels"))),
   tool("gmail_list_drafts", "List Gmail drafts.", gmailSearchSchema("drafts"), "read", { any: [SCOPE.gmailRead, SCOPE.gmailModify] }, (token, input) => googleJson(token, gmailUrl("users/me/drafts", gmailSearchQuery(input)))),
   tool("gmail_get_draft", "Get one Gmail draft.", object({ draftId: string("Draft ID."), format: string("Message format.", { enum: ["full", "metadata", "minimal", "raw"] }) }, ["draftId"]), "read", { any: [SCOPE.gmailRead, SCOPE.gmailModify] }, (token, input) => googleJson(token, gmailUrl(`users/me/drafts/${encodeURIComponent(requiredString(input.draftId, "draftId"))}`, { format: optionalString(input.format) ?? "full" }))),
-  tool("gmail_create_draft", "Create a reviewable Gmail draft. This does not send it.", mailSchema(), "full", { all: [SCOPE.gmailModify] }, (token, input) => googleJson(token, gmailUrl("users/me/drafts"), { method: "POST", body: jsonBody({ message: compact({ raw: encodeMail(input), threadId: optionalString(input.threadId) }) }) }), { openWorld: true }),
-  tool("gmail_update_draft", "Replace the content of a Gmail draft.", mailSchema({ draftId: string("Draft ID.") }, ["draftId"]), "full", { all: [SCOPE.gmailModify] }, (token, input) => googleJson(token, gmailUrl(`users/me/drafts/${encodeURIComponent(requiredString(input.draftId, "draftId"))}`), { method: "PUT", body: jsonBody({ id: requiredString(input.draftId, "draftId"), message: compact({ raw: encodeMail(input), threadId: optionalString(input.threadId) }) }) }), { idempotent: true, openWorld: true }),
+  tool("gmail_create_draft", "Create a reviewable Gmail draft. This does not send it.", mailSchema(), "full", { all: [SCOPE.gmailModify] }, async (token, input, context) => googleJson(token, gmailUrl("users/me/drafts"), { method: "POST", body: jsonBody({ message: compact({ raw: await encodeMail(input, context), threadId: optionalString(input.threadId) }) }) }), { openWorld: true }),
+  tool("gmail_update_draft", "Replace the content of a Gmail draft.", mailSchema({ draftId: string("Draft ID.") }, ["draftId"]), "full", { all: [SCOPE.gmailModify] }, async (token, input, context) => googleJson(token, gmailUrl(`users/me/drafts/${encodeURIComponent(requiredString(input.draftId, "draftId"))}`), { method: "PUT", body: jsonBody({ id: requiredString(input.draftId, "draftId"), message: compact({ raw: await encodeMail(input, context), threadId: optionalString(input.threadId) }) }) }), { idempotent: true, openWorld: true }),
   tool("gmail_send_draft", "Send an existing Gmail draft.", object({ draftId: string("Draft ID.") }, ["draftId"]), "full", { all: [SCOPE.gmailModify] }, (token, input) => googleJson(token, gmailUrl("users/me/drafts/send"), { method: "POST", body: jsonBody({ id: requiredString(input.draftId, "draftId") }) }), { destructive: true, openWorld: true }),
-  tool("gmail_send_message", "Send an email from the connected Gmail account.", mailSchema(), "full", { all: [SCOPE.gmailModify] }, (token, input) => googleJson(token, gmailUrl("users/me/messages/send"), { method: "POST", body: jsonBody(compact({ raw: encodeMail(input), threadId: optionalString(input.threadId) })) }), { destructive: true, openWorld: true }),
-  tool("gmail_reply_to_thread", "Send a correctly threaded reply. Supply the parent Message-ID and References headers from the thread.", mailSchema({ threadId: string("Thread ID."), inReplyTo: string("Parent Message-ID header."), references: string("References header."), subject: string("Matching subject.") }, ["threadId", "inReplyTo", "references"]), "full", { all: [SCOPE.gmailModify] }, (token, input) => googleJson(token, gmailUrl("users/me/messages/send"), { method: "POST", body: jsonBody({ raw: encodeMail(input), threadId: requiredString(input.threadId, "threadId") }) }), { destructive: true, openWorld: true }),
+  tool("gmail_send_message", "Send an email from the connected Gmail account.", mailSchema(), "full", { all: [SCOPE.gmailModify] }, async (token, input, context) => googleJson(token, gmailUrl("users/me/messages/send"), { method: "POST", body: jsonBody(compact({ raw: await encodeMail(input, context), threadId: optionalString(input.threadId) })) }), { destructive: true, openWorld: true }),
+  tool("gmail_reply_to_thread", "Send a correctly threaded reply. Supply the parent Message-ID and References headers from the thread.", mailSchema({ threadId: string("Thread ID."), inReplyTo: string("Parent Message-ID header."), references: string("References header."), subject: string("Matching subject.") }, ["threadId", "inReplyTo", "references"]), "full", { all: [SCOPE.gmailModify] }, async (token, input, context) => googleJson(token, gmailUrl("users/me/messages/send"), { method: "POST", body: jsonBody({ raw: await encodeMail(input, context), threadId: requiredString(input.threadId, "threadId") }) }), { destructive: true, openWorld: true }),
   tool("gmail_apply_labels", "Apply labels to a message or thread.", gmailLabelsSchema(true), "full", { all: [SCOPE.gmailModify] }, (token, input) => modifyGmailLabels(token, { ...input, remove: false }), { idempotent: true }),
   tool("gmail_remove_labels", "Remove labels from a message or thread.", gmailLabelsSchema(false), "full", { all: [SCOPE.gmailModify] }, (token, input) => modifyGmailLabels(token, { ...input, remove: true }), { idempotent: true }),
   tool("gmail_mark_read", "Mark a message or thread read.", gmailTargetSchema(), "full", { all: [SCOPE.gmailModify] }, (token, input) => modifyGmailLabels(token, { ...input, labelIds: ["UNREAD"], remove: true }), { idempotent: true }),
@@ -257,7 +267,7 @@ export function googleToolsRequiringApproval(connector: GoogleConnectorKey, acce
     .map((item) => item.name);
 }
 
-export async function executeGoogleTool(connector: GoogleConnectorKey, access: GoogleAccessLevel, name: string, token: string, input: Record<string, unknown>, accountEmail: string | null, grantedScopes: readonly string[], context: { artifactImporter?: ConnectorArtifactImporter } = {}): Promise<unknown> {
+export async function executeGoogleTool(connector: GoogleConnectorKey, access: GoogleAccessLevel, name: string, token: string, input: Record<string, unknown>, accountEmail: string | null, grantedScopes: readonly string[], context: Omit<ToolContext, "accountEmail"> = {}): Promise<unknown> {
   const definition = toolsByConnector[connector].find((candidate) => candidate.name === name);
   if (!definition || (access === "read" && definition.access === "full") || !scopeAllows(definition.scopes, grantedScopes)) throw new Error(`Tool ${name} is not authorized for this connection`);
   return definition.run(token, input, { accountEmail, ...context });
@@ -525,8 +535,114 @@ function gmailSearchQuery(input: Record<string, unknown>): Record<string, QueryV
 }
 function gmailGetSchema(id: string, raw = false): Record<string, unknown> { return object({ [id]: string("Gmail resource ID."), format: string("Response format.", { enum: raw ? ["full", "metadata", "minimal", "raw"] : ["full", "metadata", "minimal"] }), metadataHeaders: stringArray("Headers returned with metadata format.", 100) }, [id]); }
 function gmailGetQuery(input: Record<string, unknown>): Record<string, QueryValue> { return { format: optionalString(input.format) ?? "full", metadataHeaders: optionalStringArray(input.metadataHeaders) }; }
-function mailSchema(extra: Record<string, unknown> = {}, extraRequired: string[] = []): Record<string, unknown> { return object({ to: stringArray("To recipients.", 500), cc: stringArray("CC recipients.", 500), bcc: stringArray("BCC recipients.", 500), subject: string("Email subject."), body: string("Email body."), contentType: string("Body format.", { enum: ["text/plain", "text/html"] }), attachments: { type: "array", maxItems: 20, items: object({ filename: string("Filename."), mimeType: string("MIME type."), dataBase64: string("Base64 attachment data.") }, ["filename", "dataBase64"]) }, threadId: string("Optional thread ID."), inReplyTo: string("Optional parent Message-ID."), references: string("Optional References header."), ...extra }, ["to", "subject", "body", ...extraRequired]); }
-function encodeMail(input: Record<string, unknown>): string { const to = requiredStringArray(input.to, "to"); const cc = optionalStringArray(input.cc) ?? []; const bcc = optionalStringArray(input.bcc) ?? []; if (to.length + cc.length + bcc.length > 500) throw new Error("Gmail allows at most 500 recipients per message"); const attachments = Array.isArray(input.attachments) ? input.attachments.map((value) => requiredObject(value, "attachment")) : []; const baseHeaders = [`To: ${safeHeaderList(to)}`, ...(cc.length ? [`Cc: ${safeHeaderList(cc)}`] : []), ...(bcc.length ? [`Bcc: ${safeHeaderList(bcc)}`] : []), `Subject: ${safeHeader(requiredString(input.subject, "subject"))}`, "MIME-Version: 1.0", ...(optionalString(input.inReplyTo) ? [`In-Reply-To: ${safeHeader(optionalString(input.inReplyTo)!)}`] : []), ...(optionalString(input.references) ? [`References: ${safeHeader(optionalString(input.references)!)}`] : [])]; const contentType = optionalString(input.contentType) ?? "text/plain"; let raw: string; if (!attachments.length) raw = `${baseHeaders.join("\r\n")}\r\nContent-Type: ${contentType}; charset=UTF-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n${stringValue(input.body)}`; else { const boundary = `berry_${randomUUID().replace(/-/g, "")}`; const parts = [`${baseHeaders.join("\r\n")}\r\nContent-Type: multipart/mixed; boundary="${boundary}"`, `--${boundary}\r\nContent-Type: ${contentType}; charset=UTF-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n${stringValue(input.body)}`]; for (const attachment of attachments) { const filename = safeHeader(requiredString(attachment.filename, "attachment filename")).replace(/["\\]/g, "_"); const data = Buffer.from(requiredString(attachment.dataBase64, "attachment data"), "base64"); if (data.byteLength > 20 * 1024 * 1024) throw new Error("Each Gmail attachment is limited to 20 MB in Berry"); parts.push(`--${boundary}\r\nContent-Type: ${optionalString(attachment.mimeType) ?? "application/octet-stream"}; name="${filename}"\r\nContent-Disposition: attachment; filename="${filename}"\r\nContent-Transfer-Encoding: base64\r\n\r\n${data.toString("base64").replace(/(.{76})/g, "$1\r\n")}`); } parts.push(`--${boundary}--`); raw = parts.join("\r\n"); } return Buffer.from(raw, "utf8").toString("base64url"); }
+function mailSchema(extra: Record<string, unknown> = {}, extraRequired: string[] = []): Record<string, unknown> {
+  return object({
+    to: stringArray("To recipients.", 500),
+    cc: stringArray("CC recipients.", 500),
+    bcc: stringArray("BCC recipients.", 500),
+    subject: string("Email subject."),
+    body: string("Email body."),
+    contentType: string("Body format.", { enum: ["text/plain", "text/html"] }),
+    attachments: {
+      type: "array", maxItems: 20,
+      description: "For each task file use {filename, fileId}. Berry reads the original verified bytes. Use exactly one of fileId or dataBase64.",
+      items: {
+        ...object({
+          filename: string("Original filename shown for review."),
+          fileId: string("Preferred. Berry artifact.fileId from this task, the UUID after /inputs/ in its sandbox path. Never use a Google ID or a path.", { pattern: BERRY_FILE_ID }),
+          mimeType: string("MIME type for inline data."),
+          dataBase64: string("Only for actual base64 bytes. Never supply a path, object, URL, placeholder or checksum. Use fileId for task files."),
+        }, ["filename"]),
+        oneOf: [{ required: ["fileId"] }, { required: ["dataBase64"] }],
+      },
+    },
+    threadId: string("Optional thread ID."),
+    inReplyTo: string("Optional parent Message-ID."),
+    references: string("Optional References header."),
+    ...extra,
+  }, ["to", "subject", "body", ...extraRequired]);
+}
+
+function inlineMailBytes(value: unknown, maxBytes: number): Buffer {
+  const invalid = "Invalid Gmail attachment data. Use fileId for a Berry task file or provide actual base64 bytes.";
+  if (typeof value !== "string" || !value.length || value.length > Math.ceil(maxBytes / 3) * 4 + 1024 * 1024) throw new Error(invalid);
+  const encoded = value.replace(/[\r\n\t ]/g, "");
+  if (!encoded || encoded.length > Math.ceil(maxBytes / 3) * 4 || /[^a-zA-Z0-9+/=]/.test(encoded)) throw new Error(invalid);
+  // Buffer.from alone silently drops invalid characters and decodes paths as corrupt files.
+  const bytes = Buffer.from(encoded, "base64");
+  const canonical = bytes.toString("base64");
+  if (encoded !== canonical && encoded !== canonical.replace(/=+$/, "")) throw new Error(invalid);
+  return bytes;
+}
+
+async function mailAttachment(value: unknown, context: ToolContext, maxBytes: number) {
+  const item = requiredObject(value, "attachment");
+  const filename = requiredString(item.filename, "attachment filename");
+  if (/[\r\n\0]/.test(filename)) throw new Error("Invalid attachment filename");
+  if (("fileId" in item) === ("dataBase64" in item)) throw new Error("Supply exactly one of fileId or dataBase64 per attachment");
+  let data: Buffer;
+  let mediaType: string;
+  if ("fileId" in item) {
+    const fileId = requiredString(item.fileId, "Berry fileId");
+    if (!new RegExp(BERRY_FILE_ID).test(fileId)) throw new Error("Use the Berry fileId UUID from this task");
+    if (!context.readAttachment) throw new Error("Berry attachments require a task session");
+    const file = await context.readAttachment(fileId, maxBytes);
+    if (filename !== file.name) throw new Error("Attachment filename must match the selected Berry file. Check the fileId and original filename.");
+    data = Buffer.from(file.bytes.buffer, file.bytes.byteOffset, file.bytes.byteLength);
+    mediaType = normalizeMediaType(file.mediaType) ?? "application/octet-stream";
+  } else {
+    data = inlineMailBytes(item.dataBase64, maxBytes);
+    mediaType = normalizeMediaType(item.mimeType ?? "application/octet-stream") ?? "";
+    if (!mediaType) throw new Error("Invalid attachment MIME type");
+  }
+  if (!data.length || data.length > maxBytes) throw new Error("Attachment is empty or exceeds the Gmail attachment limit");
+  if ((mediaType === "application/pdf" || /\.pdf$/i.test(filename)) && !data.subarray(0, 5).equals(Buffer.from("%PDF-"))) {
+    throw new Error("Attachment is missing its PDF header. Use fileId for the original Berry file.");
+  }
+  return { filename: filename.replace(/["\\]/g, "_"), data, mediaType };
+}
+
+async function encodeMail(input: Record<string, unknown>, context: ToolContext): Promise<string> {
+  const to = requiredStringArray(input.to, "to");
+  const cc = optionalStringArray(input.cc) ?? [];
+  const bcc = optionalStringArray(input.bcc) ?? [];
+  if (to.length + cc.length + bcc.length > 500) throw new Error("Gmail allows at most 500 recipients per message");
+  const attachments = input.attachments === undefined ? [] : input.attachments;
+  if (!Array.isArray(attachments) || attachments.length > 20) throw new Error("Supply an array of at most 20 Gmail attachments");
+  const inReplyTo = optionalString(input.inReplyTo);
+  const references = optionalString(input.references);
+  const headers = [
+    `To: ${safeHeaderList(to)}`,
+    ...(cc.length ? [`Cc: ${safeHeaderList(cc)}`] : []),
+    ...(bcc.length ? [`Bcc: ${safeHeaderList(bcc)}`] : []),
+    `Subject: ${safeHeader(requiredString(input.subject, "subject"))}`,
+    "MIME-Version: 1.0",
+    ...(inReplyTo ? [`In-Reply-To: ${safeHeader(inReplyTo)}`] : []),
+    ...(references ? [`References: ${safeHeader(references)}`] : []),
+  ];
+  const contentType = requiredEnum(input.contentType ?? "text/plain", ["text/plain", "text/html"], "contentType");
+  const body = `Content-Type: ${contentType}; charset=UTF-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n${stringValue(input.body)}`;
+  if (!attachments.length) return Buffer.from([...headers, body].join("\r\n")).toString("base64url");
+
+  const boundary = `berry_${randomUUID().replace(/-/g, "")}`;
+  const parts = [...headers, `Content-Type: multipart/mixed; boundary="${boundary}"`, "", `--${boundary}`, body];
+  let remaining = GMAIL_TOTAL_FILE_BYTES;
+  for (const attachment of attachments) {
+    const { filename, data, mediaType } = await mailAttachment(attachment, context, Math.min(remaining, GMAIL_FILE_BYTES));
+    remaining -= data.length;
+    parts.push(
+      `--${boundary}`,
+      `Content-Type: ${mediaType}; name="${filename}"`,
+      `Content-Disposition: attachment; filename="${filename}"`,
+      "Content-Transfer-Encoding: base64",
+      "",
+      data.toString("base64").replace(/(.{76})(?=.)/g, "$1\r\n"),
+    );
+  }
+  parts.push(`--${boundary}--`, "");
+  return Buffer.from(parts.join("\r\n")).toString("base64url");
+}
+
 function gmailTargetSchema(): Record<string, unknown> { return object({ targetType: string("Message or thread.", { enum: ["message", "thread"] }), id: string("Message or thread ID.") }, ["targetType", "id"]); }
 function gmailLabelsSchema(apply: boolean): Record<string, unknown> { return object({ ...gmailTargetSchema().properties as Record<string, unknown>, labelIds: stringArray(`${apply ? "Apply" : "Remove"} these label IDs.`, 100) }, ["targetType", "id", "labelIds"]); }
 function modifyGmailLabels(token: string, input: Record<string, unknown>) { const target = requiredEnum(input.targetType, ["message", "thread"], "targetType"); const labels = requiredStringArray(input.labelIds, "labelIds").slice(0, 100); const remove = input.remove === true || input.targetAction === "remove" || false; const method = target === "message" ? "messages" : "threads"; return googleJson(token, gmailUrl(`users/me/${method}/${encodeURIComponent(requiredString(input.id, "id"))}/modify`), { method: "POST", body: jsonBody({ addLabelIds: remove ? [] : labels, removeLabelIds: remove ? labels : [] }) }); }

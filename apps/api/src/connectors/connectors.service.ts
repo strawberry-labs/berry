@@ -45,6 +45,7 @@ import {
   googleToolCatalog,
   googleToolsRequiringApproval,
   type ConnectorArtifactImport,
+  type ConnectorAttachmentReader,
   type GoogleConnectorKey,
 } from "./google-tools.ts";
 
@@ -143,6 +144,8 @@ type StoredGoogleToken = {
 };
 const CONNECTOR_SESSION_MAX_RUN_EXTENSION_SECONDS = 24 * 60 * 60;
 const CONNECTOR_SESSION_ENDED_MESSAGE = "Berry's connector session for this task has ended. This is not a Google sign-in problem and does not require reconnecting Google; send a new message to continue.";
+
+type ConnectorTaskScope = { tenantId: string; userId: string; taskId: string; sessionId: string };
 
 type ConnectorSession = {
   tenantId: string;
@@ -991,11 +994,8 @@ export class ConnectorsService {
     connectorKey: string,
     request: unknown,
     options: {
-      importArtifact?: (context: {
-        tenantId: string;
-        userId: string;
-        taskId: string;
-        sessionId: string;
+      readAttachment?: (context: ConnectorTaskScope, fileId: string, maxBytes: number) => ReturnType<ConnectorAttachmentReader>;
+      importArtifact?: (context: ConnectorTaskScope & {
         connectorKey: GoogleConnectorKey;
         accountEmail: string | null;
       }, input: ConnectorArtifactImport) => Promise<unknown>;
@@ -1028,16 +1028,10 @@ export class ConnectorsService {
       if (connection.status === "reauth_required") throw new GoogleReconnectRequired(connection);
       const args = params.arguments && typeof params.arguments === "object" && !Array.isArray(params.arguments) ? params.arguments as Record<string, unknown> : {};
       const accessToken = await this.#googleAccessToken(session.tenantId, row, connection);
-      const artifactImporter = session.taskId && session.sessionId && options.importArtifact
-        ? (artifact: ConnectorArtifactImport) => options.importArtifact!({
-            tenantId: session.tenantId,
-            userId: session.userId,
-            taskId: session.taskId!,
-            sessionId: session.sessionId!,
-            connectorKey,
-            accountEmail: connection.account_email,
-          }, artifact)
+      const scope = session.taskId && session.sessionId
+        ? { tenantId: session.tenantId, userId: session.userId, taskId: session.taskId, sessionId: session.sessionId }
         : undefined;
+      const { importArtifact, readAttachment } = options;
       const result = await executeGoogleTool(
         connectorKey,
         accessLevel,
@@ -1046,7 +1040,14 @@ export class ConnectorsService {
         args,
         connection.account_email,
         connection.granted_scopes ?? [],
-        artifactImporter ? { artifactImporter } : {},
+        {
+          ...(scope && importArtifact ? {
+            artifactImporter: (artifact) => importArtifact({ ...scope, connectorKey, accountEmail: connection.account_email }, artifact),
+          } : {}),
+          ...(scope && readAttachment && connectorKey === "gmail" ? {
+            readAttachment: (fileId, maxBytes) => readAttachment(scope, fileId, maxBytes),
+          } : {}),
+        },
       );
       return { status: 200, body: { jsonrpc: "2.0", id: rpc.id, result: { content: [{ type: "text", text: googleToolText(name, result) }], structuredContent: result, isError: false } } };
     } catch (cause) {
